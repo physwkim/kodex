@@ -28,7 +28,28 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `ensure_running` spawns this path instead.
 pub fn exe_path() -> &'static std::path::Path {
     static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    EXE.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kodex")))
+    EXE.get_or_init(|| {
+        invoked_path()
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("kodex"))
+    })
+}
+
+/// The name this process was run by (argv[0], looked up on PATH if bare),
+/// with symlinks kept: `current_exe()` resolves them, so an upgrade that
+/// repoints a symlinked install would go unseen. `None` unless it leads to
+/// this executable.
+fn invoked_path() -> Option<PathBuf> {
+    let arg0 = PathBuf::from(std::env::args_os().next()?);
+    let path = if arg0.components().count() > 1 {
+        std::env::current_dir().ok()?.join(arg0)
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(&arg0))
+            .find(|p| p.is_file())?
+    };
+    let this = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    (std::fs::canonicalize(&path).ok()? == this).then_some(path)
 }
 
 /// Check if actor is already running.

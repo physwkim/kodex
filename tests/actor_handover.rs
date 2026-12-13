@@ -252,3 +252,21 @@ fn serve_started_beside_a_running_actor_respawns_after_exe_replaced() {
     assert_answered(&serve.call(2), 2);
     assert_ne!(sb.actor_pid(), old);
 }
+
+#[test]
+fn repointed_symlink_install_gets_a_fresh_actor() {
+    let sb = Sandbox::new();
+    let bin = sb.home.path().join("bin");
+    std::fs::rename(bin.join("kodex"), bin.join("kodex-1")).unwrap();
+    std::os::unix::fs::symlink("kodex-1", bin.join("kodex")).unwrap();
+    assert_imported(&sb.import());
+    let old = sb.actor_pid();
+    // An upgrade that installs a new file and repoints the link, leaving
+    // the old file in place.
+    std::fs::copy(env!("CARGO_BIN_EXE_kodex"), bin.join("kodex-2")).unwrap();
+    std::os::unix::fs::symlink("kodex-2", bin.join("kodex.new")).unwrap();
+    std::fs::rename(bin.join("kodex.new"), bin.join("kodex")).unwrap();
+    assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
+    assert_imported(&sb.import());
+    assert_ne!(sb.actor_pid(), old);
+}
