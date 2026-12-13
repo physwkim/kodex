@@ -52,6 +52,8 @@ pub fn serve(_graph_path: &Path) {
             Err(_) => break,
         }
     }
+    // A client that closes stdin may still read the answers to what it sent.
+    link.wait_answered();
 }
 
 /// The connection to the actor, which outlives any one actor: when an actor
@@ -60,10 +62,12 @@ pub fn serve(_graph_path: &Path) {
 struct ActorLink {
     state: std::sync::Mutex<LinkState>,
     request_sent: std::sync::Condvar,
+    all_answered: std::sync::Condvar,
 }
 
 struct LinkState {
-    /// Requests forwarded but not answered, as (JSON id, line), in send order.
+    /// Requests forwarded and not yet answered on stdout, as (JSON id,
+    /// line), in send order.
     pending: Vec<(String, String)>,
     /// To `write_requests`, sent under this lock so its order matches
     /// `pending`: a request is resent on a new connection or written to it,
@@ -109,6 +113,15 @@ impl ActorLink {
                 out,
             }),
             request_sent: std::sync::Condvar::new(),
+            all_answered: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Block until every forwarded request is answered.
+    fn wait_answered(&self) {
+        let mut st = self.state.lock().unwrap();
+        while !st.pending.is_empty() {
+            st = self.all_answered.wait(st).unwrap();
         }
     }
 
@@ -129,9 +142,11 @@ impl ActorLink {
             let stream = self.reconnect();
             for line in BufReader::new(stream).lines() {
                 let Ok(l) = line else { break };
-                if self.answered(&l) {
+                let id = json_id(&l);
+                if self.awaits(id.as_deref()) {
                     println!("{}", wrap_actor_response(&l));
                     let _ = std::io::stdout().flush();
+                    self.settle(id.as_slice());
                 }
             }
         }
@@ -161,12 +176,8 @@ impl ActorLink {
                         );
                     }
                     let _ = std::io::stdout().flush();
+                    self.settle(&ids);
                     let mut st = self.state.lock().unwrap();
-                    for id in &ids {
-                        if let Some(i) = st.pending.iter().position(|(p, _)| p == id) {
-                            st.pending.remove(i);
-                        }
-                    }
                     while st.pending.is_empty() {
                         st = self.request_sent.wait(st).unwrap();
                     }
@@ -175,19 +186,32 @@ impl ActorLink {
         }
     }
 
-    /// Drop a response's request from pending; false for a duplicate answer
-    /// to a request that was already answered.
-    fn answered(&self, response: &str) -> bool {
-        let Some(id) = json_id(response) else {
+    /// Whether a response answers a pending request; false for a duplicate
+    /// answer to a request that was already answered.
+    fn awaits(&self, id: Option<&str>) -> bool {
+        let Some(id) = id else {
             return true;
         };
+        id == "null"
+            || self
+                .state
+                .lock()
+                .unwrap()
+                .pending
+                .iter()
+                .any(|(p, _)| p == id)
+    }
+
+    /// Drop requests from pending once their answers are on stdout.
+    fn settle(&self, ids: &[String]) {
         let mut st = self.state.lock().unwrap();
-        match st.pending.iter().position(|(p, _)| *p == id) {
-            Some(i) => {
+        for id in ids {
+            if let Some(i) = st.pending.iter().position(|(p, _)| p == id) {
                 st.pending.remove(i);
-                true
             }
-            None => id == "null",
+        }
+        if st.pending.is_empty() {
+            self.all_answered.notify_all();
         }
     }
 }

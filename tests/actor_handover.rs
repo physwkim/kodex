@@ -382,3 +382,26 @@ fn serve_keeps_reading_while_a_large_request_is_being_written() {
     ids.sort();
     assert_eq!(ids, [1, 2, 3]);
 }
+
+#[test]
+fn serve_answers_what_it_forwarded_before_stdin_closed() {
+    let sb = Sandbox::new();
+    let mut child = sb
+        .kodex(&["serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let req = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "graph_stats", "arguments": {}}});
+    writeln!(stdin, "{req}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let reply: serde_json::Value =
+        serde_json::from_str(stdout.lines().next().unwrap_or("null")).unwrap();
+    assert_answered(&reply, 1);
+    sb.actor_pid();
+}
