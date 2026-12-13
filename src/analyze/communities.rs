@@ -56,7 +56,7 @@ pub fn community_summaries(
                     ))
                 })
                 .collect();
-            ranked.sort_by(|a, b| b.0.cmp(&a.0));
+            ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
             let top_nodes: Vec<CommunityNodeRef> = ranked
                 .into_iter()
                 .take(top_per_community)

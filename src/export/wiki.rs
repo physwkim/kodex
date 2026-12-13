@@ -88,7 +88,7 @@ pub fn to_wiki(
             .iter()
             .map(|nid| (nid.as_str(), graph.degree(nid)))
             .collect();
-        node_degrees.sort_by(|a, b| b.1.cmp(&a.1));
+        node_degrees.sort_by_key(|a| std::cmp::Reverse(a.1));
         for (nid, deg) in node_degrees.iter().take(25) {
             if let Some(node) = graph.get_node(nid) {
                 md.push_str(&format!(
@@ -173,7 +173,7 @@ pub fn to_wiki(
         if !by_relation.is_empty() {
             md.push_str("## Connections by Relation\n\n");
             let mut rels: Vec<_> = by_relation.into_iter().collect();
-            rels.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+            rels.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
             for (rel, neighbors) in rels {
                 md.push_str(&format!("### {rel}\n\n"));
                 for n in neighbors {

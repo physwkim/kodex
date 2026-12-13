@@ -571,7 +571,7 @@ fn process_request(input: &str) -> String {
                             ))
                         })
                         .collect();
-                    members.sort_by(|a, b| b.0.cmp(&a.0));
+                    members.sort_by_key(|a| std::cmp::Reverse(a.0));
                     let total = members.len();
                     let trimmed: Vec<serde_json::Value> = members
                         .into_iter()

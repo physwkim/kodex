@@ -151,7 +151,7 @@ fn query_subgraph_tokens(graph: &KodexGraph, question: &str, depth: usize) -> us
         })
         .collect();
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     let start_nodes: Vec<String> = scored
         .iter()
         .take(3)

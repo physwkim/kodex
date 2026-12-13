@@ -68,7 +68,7 @@ pub fn god_nodes_filtered(
         })
         .collect();
 
-    candidates.sort_by(|a, b| b.degree.cmp(&a.degree));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.degree));
     candidates.truncate(top_n);
     candidates
 }

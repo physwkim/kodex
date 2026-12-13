@@ -51,7 +51,7 @@ pub fn cluster(graph: &KodexGraph) -> HashMap<usize, Vec<String>> {
 
     // Re-index by size descending for deterministic ordering
     let mut sorted: Vec<(usize, Vec<String>)> = communities.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
 
     let mut result = HashMap::new();
     for (new_cid, (_old_cid, nodes)) in sorted.into_iter().enumerate() {

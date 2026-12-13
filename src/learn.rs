@@ -460,7 +460,7 @@ pub fn knowledge_context(db_path: &Path, max_items: usize, inline_top_k: usize) 
     // Recent (last 7 days)
     let mut recent: Vec<&&crate::types::KnowledgeEntry> =
         active.iter().filter(|k| k.updated_at > week_ago).collect();
-    recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    recent.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     if !recent.is_empty() {
         ctx.push_str(&format!("## Recent ({}, last 7 days)\n\n", recent.len()));
         for k in recent.iter().take(max_items / 3) {
@@ -479,7 +479,7 @@ pub fn knowledge_context(db_path: &Path, max_items: usize, inline_top_k: usize) 
         *by_type.entry(k.knowledge_type.as_str()).or_insert(0) += 1;
     }
     let mut types: Vec<_> = by_type.into_iter().collect();
-    types.sort_by(|a, b| b.1.cmp(&a.1));
+    types.sort_by_key(|a| std::cmp::Reverse(a.1));
     ctx.push_str("## By type\n\n");
     for (t, count) in &types {
         ctx.push_str(&format!("- {t}: {count}\n"));

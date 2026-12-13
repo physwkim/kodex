@@ -157,7 +157,7 @@ pub fn to_obsidian(
         if !cross_comm_counts.is_empty() {
             md.push_str("\n## Cross-Community Connections\n\n");
             let mut sorted: Vec<_> = cross_comm_counts.into_iter().collect();
-            sorted.sort_by(|a, b| b.1.cmp(&a.1));
+            sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
             for (other_cid, count) in sorted {
                 let other_label = community_labels
                     .and_then(|cl| cl.get(&other_cid))
@@ -186,7 +186,7 @@ pub fn to_obsidian(
                 bridge_scores.push((nid.as_str(), reached_communities.len()));
             }
         }
-        bridge_scores.sort_by(|a, b| b.1.cmp(&a.1));
+        bridge_scores.sort_by_key(|a| std::cmp::Reverse(a.1));
         if !bridge_scores.is_empty() {
             md.push_str("\n## Bridge Nodes\n\n");
             for (nid, reach) in bridge_scores.iter().take(5) {

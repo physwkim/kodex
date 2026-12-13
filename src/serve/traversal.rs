@@ -101,7 +101,7 @@ pub fn score_nodes_filtered(
             scored.push((total, id.clone()));
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored
 }
 
@@ -125,7 +125,7 @@ pub fn top_degree_in_filter(graph: &KodexGraph, filter: &TraversalFilter, n: usi
         .map(|id| (graph.degree(id), id.clone()))
         .filter(|(d, _)| *d > 0)
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
     ranked.into_iter().take(n).map(|(_, id)| id).collect()
 }
 

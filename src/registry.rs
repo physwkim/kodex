@@ -147,6 +147,6 @@ pub fn entry_for_dir(dir: &Path) -> Option<ProjectEntry> {
 pub fn list() -> Vec<(String, ProjectEntry)> {
     let registry = load();
     let mut entries: Vec<_> = registry.projects.into_iter().collect();
-    entries.sort_by(|a, b| b.1.last_run.cmp(&a.1.last_run));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.1.last_run));
     entries
 }

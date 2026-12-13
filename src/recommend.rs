@@ -123,7 +123,7 @@ pub fn compute_recommendations(
         });
     }
 
-    recs.sort_by(|a, b| b.priority.cmp(&a.priority));
+    recs.sort_by_key(|a| std::cmp::Reverse(a.priority));
     recs
 }
 

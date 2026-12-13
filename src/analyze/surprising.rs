@@ -87,7 +87,7 @@ pub fn surprising_connections(
         }
     }
 
-    surprises.sort_by(|a, b| b.score.cmp(&a.score));
+    surprises.sort_by_key(|a| std::cmp::Reverse(a.score));
     surprises.truncate(top_n);
     surprises
 }
