@@ -216,9 +216,12 @@ impl Requests {
     }
 }
 
-/// The modification time of the executable as it is on disk now.
-fn exe_mtime() -> Option<std::time::SystemTime> {
-    std::fs::metadata(exe_path()).ok()?.modified().ok()
+/// The executable file's identity. Replacing it (a rename over it, or a
+/// repointed symlink) changes the inode even when the mtime is kept.
+fn exe_identity() -> Option<(u64, u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(exe_path()).ok()?;
+    Some((meta.dev(), meta.ino(), meta.modified().ok()?))
 }
 
 /// Run the actor (foreground, called by `kodex actor` command).
@@ -244,8 +247,8 @@ pub fn run_actor() {
 
     // Exit once `cargo install` replaces the executable, so the next client
     // gets an actor of its own build.
-    let start_mtime = exe_mtime();
-    let replaced = || start_mtime.is_some() && exe_mtime() != start_mtime;
+    let started_as = exe_identity();
+    let replaced = || started_as.is_some() && exe_identity() != started_as;
 
     let last_activity = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

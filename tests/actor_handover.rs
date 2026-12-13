@@ -496,3 +496,24 @@ fn serve_exits_when_its_client_is_gone_with_a_request_pending() {
     let _ = child.wait();
     assert!(exited, "serve kept running with nobody to answer");
 }
+
+#[test]
+fn exe_replaced_with_its_mtime_kept_gets_a_fresh_actor() {
+    let sb = Sandbox::new();
+    assert_imported(&sb.import());
+    let old = sb.actor_pid();
+    // `cp -p`, `install -p` and store paths keep the mtime of the old file.
+    let mtime = std::fs::metadata(sb.exe()).unwrap().modified().unwrap();
+    let staged = sb.home.path().join("bin/kodex.new");
+    std::fs::copy(env!("CARGO_BIN_EXE_kodex"), &staged).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&staged)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    std::fs::rename(&staged, sb.exe()).unwrap();
+    assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
+    assert_imported(&sb.import());
+    assert_ne!(sb.actor_pid(), old);
+}
