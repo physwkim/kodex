@@ -534,3 +534,31 @@ fn second_actor_leaves_the_running_one_in_place() {
     assert_imported(&sb.import());
     assert_eq!(sb.actor_pid(), first);
 }
+
+#[test]
+fn actor_exits_only_after_the_fetch_counts_it_queued_land() {
+    let sb = Sandbox::new();
+    let mut serve = Serve::start(&sb);
+    let args = serde_json::json!({"title": "exit probe", "description": "probe entry"});
+    serve.tool(1, "learn", args, Duration::from_secs(10));
+    let old = sb.actor_pid();
+    let db = sb.home.path().join(".kodex/kodex.db");
+    let mut writer = rusqlite::Connection::open(&db).unwrap();
+    let lock = writer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let args = serde_json::json!({"query": "exit probe"});
+    serve.tool(2, "recall", args, Duration::from_secs(3));
+    sb.replace_exe();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(lock);
+    assert!(gone_within(old, Duration::from_secs(5)), "actor {old} left");
+    let fetches: i64 = writer
+        .query_row(
+            "SELECT fetch_count FROM knowledge WHERE title = 'exit probe'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fetches, 1);
+}

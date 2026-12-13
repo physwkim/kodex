@@ -280,6 +280,13 @@ pub fn run_actor() {
     let last_activity = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let requests = std::sync::Arc::new(Requests::default());
+    let (fetch_jobs, queued) = std::sync::mpsc::channel::<FetchJob>();
+    *FETCHES.lock().unwrap() = Some(fetch_jobs);
+    let fetch_worker = std::thread::spawn(move || {
+        for (db, uuids) in queued {
+            let _ = crate::storage::bump_fetch_counters(&db, &uuids);
+        }
+    });
 
     loop {
         match listener.accept() {
@@ -328,17 +335,36 @@ pub fn run_actor() {
     drop(lock);
     drop(listener);
     requests.drain();
+    // The requests are done: apply the fetch counts they queued.
+    FETCHES.lock().unwrap().take();
+    let _ = fetch_worker.join();
     // A successor may have written its pid since; at worst it goes missing.
     if std::fs::read_to_string(pid_path()).ok().as_deref() == Some(pid.as_str()) {
         let _ = std::fs::remove_file(pid_path());
     }
 }
 
+/// Fetch counts for the actor's one fetch worker, which `run_actor` joins
+/// before it exits.
+type FetchJob = (PathBuf, Vec<String>);
+static FETCHES: std::sync::Mutex<Option<std::sync::mpsc::Sender<FetchJob>>> =
+    std::sync::Mutex::new(None);
+
 /// Count a fetch of these entries without holding up the response: the
 /// update waits for the write lock, which a graph write holds for seconds.
+/// Outside an actor there is no worker, and it is counted here.
 fn record_fetches(db_path: &std::path::Path, uuids: Vec<String>) {
-    let db_path = db_path.to_path_buf();
-    std::thread::spawn(move || crate::storage::bump_fetch_counters(&db_path, &uuids));
+    if uuids.is_empty() {
+        return;
+    }
+    let job = (db_path.to_path_buf(), uuids);
+    let unsent = match FETCHES.lock().unwrap().as_ref() {
+        Some(worker) => worker.send(job).err().map(|e| e.0),
+        None => Some(job),
+    };
+    if let Some((db, uuids)) = unsent {
+        let _ = crate::storage::bump_fetch_counters(&db, &uuids);
+    }
 }
 
 /// Handle a single client connection (one JSON-RPC request per line).
