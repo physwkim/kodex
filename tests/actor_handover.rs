@@ -817,9 +817,10 @@ fn exiting_actor_gives_a_client_already_slow_the_full_write_limit() {
             panic!("connection cut after {answered} answers: {e}");
         }
         match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(answer) if answer["id"] == 1 => answered += 1,
-            // The exit refusal: what the actor had not started yet.
+            // A refusal, its handler's (with the request's id) or the exit's:
+            // the actor started nothing more, and closes the connection.
             Ok(answer) if kodex::actor::not_started(&answer) => break,
+            Ok(answer) if answer["id"] == 1 => answered += 1,
             _ => panic!("answer {answered} was cut: {line:?}"),
         }
     }
