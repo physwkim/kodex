@@ -229,26 +229,79 @@ fn serve_reconnects_and_reaps_its_actor_after_exe_replaced() {
     assert_ne!(sb.actor_pid(), old);
 }
 
-#[test]
-fn serve_resends_a_request_the_exiting_actor_left_unanswered() {
-    let sb = Sandbox::new();
-    // An actor that reads one request and exits without answering it, as
-    // a draining actor does with a request that arrives too late.
+/// An actor of this build that answers `version`, takes the next request,
+/// and exits: refusing it as not started if `refuse`, else unanswered, as
+/// an actor killed while handling it would. Returns that request.
+fn exiting_fake_actor(sb: &Sandbox, refuse: bool) -> std::thread::JoinHandle<String> {
     let listener = UnixListener::bind(sb.sock()).unwrap();
     let sock = sb.sock();
-    let fake = std::thread::spawn(move || loop {
+    std::thread::spawn(move || loop {
         let (stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        if BufReader::new(stream).read_line(&mut line).unwrap() > 0 {
-            std::fs::remove_file(&sock).unwrap();
-            return line;
+        let mut writer = stream.try_clone().unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let Some(Ok(hello)) = lines.next() else {
+            continue;
+        };
+        let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+        let reply = serde_json::json!({"jsonrpc": "2.0", "id": hello["id"],
+            "result": {"version": env!("CARGO_PKG_VERSION")}});
+        writeln!(writer, "{reply}").unwrap();
+        let request = lines.next().unwrap().unwrap();
+        if refuse {
+            let id = serde_json::from_str::<serde_json::Value>(&request).unwrap()["id"].clone();
+            let reply = serde_json::json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": kodex::actor::NOT_STARTED, "message": "exiting"}});
+            writeln!(writer, "{reply}").unwrap();
         }
-    });
+        std::fs::remove_file(&sock).unwrap();
+        return request;
+    })
+}
+
+#[test]
+fn serve_resends_a_request_the_exiting_actor_refused() {
+    let sb = Sandbox::new();
+    let fake = exiting_fake_actor(&sb, true);
     let mut serve = Serve::start(&sb);
     let reply = serve.call(7);
     assert!(fake.join().unwrap().contains("\"graph_stats\""));
     assert_answered(&reply, 7);
     sb.actor_pid();
+}
+
+#[test]
+fn serve_does_not_resend_a_request_the_actor_may_have_applied() {
+    let sb = Sandbox::new();
+    let fake = exiting_fake_actor(&sb, false);
+    let mut serve = Serve::start(&sb);
+    let reply = serve.call(7);
+    assert!(fake.join().unwrap().contains("\"graph_stats\""));
+    assert_eq!(reply["id"], 7);
+    let msg = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("may or may not have been applied"), "{reply}");
+}
+
+#[test]
+fn cli_call_resends_a_request_the_exiting_actor_refused() {
+    let sb = Sandbox::new();
+    let fake = exiting_fake_actor(&sb, true);
+    let out = sb.import();
+    assert!(fake.join().unwrap().contains("\"import_memories\""));
+    assert_imported(&out);
+    sb.actor_pid();
+}
+
+#[test]
+fn cli_call_does_not_resend_a_request_the_actor_may_have_applied() {
+    let sb = Sandbox::new();
+    let fake = exiting_fake_actor(&sb, false);
+    let out = sb.import();
+    assert!(fake.join().unwrap().contains("\"import_memories\""));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("may or may not have been applied"),
+        "{stderr}"
+    );
 }
 
 #[test]

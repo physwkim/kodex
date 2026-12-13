@@ -20,7 +20,8 @@ pub fn serve(_graph_path: &Path) {
     // thread and relays its responses to stdout on another.
     let (out, requests) = std::sync::mpsc::channel();
     let link = std::sync::Arc::new(ActorLink::new(out));
-    std::thread::spawn(move || write_requests(requests));
+    let writer_link = link.clone();
+    std::thread::spawn(move || writer_link.write_requests(requests));
     let reader_link = link.clone();
     std::thread::spawn(move || reader_link.relay_responses());
 
@@ -57,7 +58,7 @@ pub fn serve(_graph_path: &Path) {
 
 /// The connection to the actor, which outlives any one actor: when an actor
 /// exits (idle timeout, or its executable was replaced) the link connects to
-/// a fresh one and resends every request the old one left unanswered.
+/// a fresh one and resends every request the old one did not start.
 struct ActorLink {
     state: std::sync::Mutex<LinkState>,
     request_sent: std::sync::Condvar,
@@ -65,43 +66,28 @@ struct ActorLink {
 }
 
 struct LinkState {
-    /// Requests forwarded and not yet answered on stdout, as (JSON id,
-    /// line), in send order.
-    pending: Vec<(String, String)>,
+    /// Requests forwarded and not yet answered on stdout, in send order.
+    pending: Vec<Pending>,
     /// To `write_requests`, sent under this lock so its order matches
     /// `pending`: a request is resent on a new connection or written to it,
     /// never both.
     out: std::sync::mpsc::Sender<Outgoing>,
 }
 
+struct Pending {
+    id: String,
+    line: String,
+    /// The connection it may have reached: set before it is written there,
+    /// cleared if that write fails.
+    sent_on: Option<u64>,
+}
+
 /// What `write_requests` writes. No lock is held, and the relay thread
 /// never writes, so a blocked write cannot stop responses being read.
 enum Outgoing {
-    Request(String),
+    Request(Option<String>, String),
     /// A new connection and the requests pending when it was made.
-    Connected(std::os::unix::net::UnixStream, Vec<String>),
-}
-
-/// Write requests to the current actor connection. After a failed write
-/// it writes nothing more there; the relay sees the actor close it, and
-/// reads the answers already sent first.
-fn write_requests(requests: std::sync::mpsc::Receiver<Outgoing>) {
-    let mut writer: Option<std::os::unix::net::UnixStream> = None;
-    for msg in requests {
-        let lines = match msg {
-            Outgoing::Request(line) => vec![line],
-            Outgoing::Connected(w, resend) => {
-                writer = Some(w);
-                resend
-            }
-        };
-        if let Some(w) = writer.as_mut() {
-            let written = lines.iter().try_for_each(|l| writeln!(w, "{l}"));
-            if written.and_then(|_| w.flush()).is_err() {
-                writer = None;
-            }
-        }
-    }
+    Connected(u64, std::os::unix::net::UnixStream, Vec<(String, String)>),
 }
 
 impl ActorLink {
@@ -128,45 +114,120 @@ impl ActorLink {
     /// goes out when the relay thread reconnects.
     fn send(&self, line: String) {
         let mut st = self.state.lock().unwrap();
-        if let Some(id) = json_id(&line) {
-            st.pending.push((id, line.clone()));
+        let id = json_id(&line);
+        if let Some(id) = &id {
+            st.pending.push(Pending {
+                id: id.clone(),
+                line: line.clone(),
+                sent_on: None,
+            });
         }
-        let _ = st.out.send(Outgoing::Request(line));
+        let _ = st.out.send(Outgoing::Request(id, line));
         self.request_sent.notify_all();
+    }
+
+    /// Write requests to the current actor connection. After a failed write
+    /// it writes nothing more there; the relay sees the actor close it, and
+    /// reads the answers already sent first.
+    fn write_requests(&self, requests: std::sync::mpsc::Receiver<Outgoing>) {
+        let mut conn: Option<(u64, std::os::unix::net::UnixStream)> = None;
+        for msg in requests {
+            let lines = match msg {
+                Outgoing::Request(id, line) => vec![(id, line)],
+                Outgoing::Connected(n, w, resend) => {
+                    conn = Some((n, w));
+                    resend.into_iter().map(|(id, l)| (Some(id), l)).collect()
+                }
+            };
+            for (id, line) in lines {
+                let Some((n, w)) = conn.as_mut() else { break };
+                let n = *n;
+                self.set_sent_on(id.as_deref(), |_| Some(n));
+                if writeln!(w, "{line}").and_then(|_| w.flush()).is_err() {
+                    self.set_sent_on(id.as_deref(), |was| was.filter(|&c| c != n));
+                    conn = None;
+                }
+            }
+        }
+    }
+
+    /// Update a pending request's `sent_on`.
+    fn set_sent_on(&self, id: Option<&str>, update: impl FnOnce(Option<u64>) -> Option<u64>) {
+        let Some(id) = id else { return };
+        let mut st = self.state.lock().unwrap();
+        if let Some(p) = st.pending.iter_mut().find(|p| p.id == id) {
+            p.sent_on = update(p.sent_on);
+        }
     }
 
     /// Relay actor responses to stdout, reconnecting whenever the actor goes.
     fn relay_responses(&self) {
+        let mut conn = 0u64;
         loop {
-            let stream = self.reconnect();
-            for line in BufReader::new(stream).lines() {
+            conn += 1;
+            let reader = self.reconnect(conn);
+            let mut refused = false;
+            for line in reader.lines() {
                 let Ok(l) = line else { break };
+                // An exiting actor refuses a request and closes; it started
+                // nothing from there on, so all that is pending is resent.
+                if serde_json::from_str(&l).is_ok_and(|r| kodex::actor::not_started(&r)) {
+                    refused = true;
+                    continue;
+                }
                 let id = json_id(&l);
                 if self.awaits(id.as_deref()) {
                     emit(&wrap_actor_response(&l));
                     self.settle(id.as_slice());
                 }
             }
+            if !refused {
+                self.abandon_in_flight(conn);
+            }
+        }
+    }
+
+    /// After a connection is lost without a refusal: its oldest unanswered
+    /// request may be the one the actor was handling (it handles them in
+    /// order), so it is answered with an error instead of being resent.
+    fn abandon_in_flight(&self, conn: u64) {
+        let id = {
+            let st = self.state.lock().unwrap();
+            st.pending
+                .iter()
+                .find(|p| p.sent_on == Some(conn))
+                .map(|p| p.id.clone())
+        };
+        if let Some(id) = id {
+            emit(&format!(
+                r#"{{"jsonrpc":"2.0","error":{{"code":-32000,"message":"the kodex actor exited while handling this request; it may or may not have been applied"}},"id":{id}}}"#
+            ));
+            self.settle(&[id]);
         }
     }
 
     /// Connect to an actor and resend what is pending. If no actor can be
     /// reached, answer the pending requests with an error and wait for the
     /// next request before trying again.
-    fn reconnect(&self) -> std::os::unix::net::UnixStream {
+    fn reconnect(&self, conn: u64) -> BufReader<std::os::unix::net::UnixStream> {
         loop {
-            match kodex::actor::connect().and_then(|s| Ok((s.try_clone()?, s))) {
+            let served = kodex::actor::connect_served().and_then(|(s, _)| Ok((s.try_clone()?, s)));
+            match served {
                 Ok((writer, stream)) => {
                     let st = self.state.lock().unwrap();
-                    let resend = st.pending.iter().map(|(_, line)| line.clone()).collect();
-                    let _ = st.out.send(Outgoing::Connected(writer, resend));
-                    return stream;
+                    let resend = st
+                        .pending
+                        .iter()
+                        .map(|p| (p.id.clone(), p.line.clone()))
+                        .collect();
+                    let _ = st.out.send(Outgoing::Connected(conn, writer, resend));
+                    return BufReader::new(stream);
                 }
                 Err(e) => {
                     eprintln!("[kodex-serve] {e}");
                     let ids: Vec<String> = {
                         let st = self.state.lock().unwrap();
-                        st.pending.iter().map(|(id, _)| id.clone()).collect()
+                        st.pending.iter().map(|p| p.id.clone()).collect()
                     };
                     for id in &ids {
                         emit(&format!(
@@ -196,14 +257,14 @@ impl ActorLink {
                 .unwrap()
                 .pending
                 .iter()
-                .any(|(p, _)| p == id)
+                .any(|p| p.id == id)
     }
 
     /// Drop requests from pending once their answers are on stdout.
     fn settle(&self, ids: &[String]) {
         let mut st = self.state.lock().unwrap();
         for id in ids {
-            if let Some(i) = st.pending.iter().position(|(p, _)| p == id) {
+            if let Some(i) = st.pending.iter().position(|p| p.id == *id) {
                 st.pending.remove(i);
             }
         }

@@ -113,26 +113,53 @@ pub fn connect() -> crate::error::Result<std::os::unix::net::UnixStream> {
     )))
 }
 
-/// One request/response round trip on an actor connection; `None` if the
-/// connection closed or broke unanswered, as it does with an exiting actor.
+/// The error code of an answer saying the actor did not start the request,
+/// because it is exiting: the client sends it to the next actor. A request
+/// left unanswered any other way may have been applied, and is not resent.
+pub const NOT_STARTED: i64 = -32010;
+
+/// Whether an actor response is a `NOT_STARTED` refusal.
+pub fn not_started(response: &serde_json::Value) -> bool {
+    response["error"]["code"].as_i64() == Some(NOT_STARTED)
+}
+
+/// How a request sent to an actor ended.
+enum Reply {
+    Answered(serde_json::Value),
+    /// Refused with `NOT_STARTED`, or never delivered.
+    NotStarted,
+    /// The connection closed after the request went out.
+    Lost,
+}
+
+/// One request/response round trip on an actor connection.
 fn round_trip(
     stream: &std::os::unix::net::UnixStream,
     method: &str,
     params: serde_json::Value,
-) -> crate::error::Result<Option<serde_json::Value>> {
+) -> Reply {
     let request =
         serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
     let mut writer = stream;
-    let mut line = String::new();
-    // A broken connection is an unanswered request too: an actor that
-    // stops reading never started it.
-    let answered = writeln!(writer, "{request}")
-        .and_then(|_| BufReader::new(stream).read_line(&mut line))
-        .is_ok_and(|n| n > 0);
-    if !answered {
-        return Ok(None);
+    if writeln!(writer, "{request}").is_err() {
+        return Reply::NotStarted;
     }
-    let response: serde_json::Value = serde_json::from_str(&line)?;
+    let mut line = String::new();
+    if !BufReader::new(stream)
+        .read_line(&mut line)
+        .is_ok_and(|n| n > 0)
+    {
+        return Reply::Lost;
+    }
+    match serde_json::from_str::<serde_json::Value>(&line) {
+        Ok(response) if not_started(&response) => Reply::NotStarted,
+        Ok(response) => Reply::Answered(response),
+        Err(_) => Reply::Lost,
+    }
+}
+
+/// The result of an actor response, or its error.
+fn result_of(response: serde_json::Value) -> crate::error::Result<serde_json::Value> {
     let failure = response
         .get("error")
         .or_else(|| response.get("result").and_then(|r| r.get("error")));
@@ -143,8 +170,24 @@ fn round_trip(
     response
         .get("result")
         .cloned()
-        .map(Some)
         .ok_or_else(|| crate::error::KodexError::Other("actor: response has no result".into()))
+}
+
+/// Connect to an actor that is serving the connection: one that answers a
+/// `version` request on it (with an error, if it predates `version`). An
+/// actor that closes a connection unanswered has started nothing on it.
+/// Returns the stream and the answer.
+pub fn connect_served() -> crate::error::Result<(std::os::unix::net::UnixStream, serde_json::Value)>
+{
+    for _ in 0..3 {
+        let stream = connect()?;
+        if let Reply::Answered(response) = round_trip(&stream, "version", serde_json::json!({})) {
+            return Ok((stream, response));
+        }
+    }
+    Err(crate::error::KodexError::Other(
+        "the kodex actor closed every connection unanswered".into(),
+    ))
 }
 
 /// How long `call` waits for an actor of another build to give way. One
@@ -156,32 +199,31 @@ const HANDOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// method answers it with an error) is given `HANDOVER_TIMEOUT` to exit,
 /// as one does once its executable is replaced, and be succeeded by one of
 /// this build; one that stays, such as another install's, is used as is.
-/// A request an exiting actor leaves unanswered goes to the next one.
+/// A request the actor did not start goes to the next one.
 pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
     let mut deadline = None;
     loop {
-        let stream = connect()?;
+        let (stream, handshake) = connect_served()?;
         // From the first connection: starting the actor is not handover time.
         let deadline =
             *deadline.get_or_insert_with(|| std::time::Instant::now() + HANDOVER_TIMEOUT);
-        let handshake = round_trip(&stream, "version", serde_json::json!({}));
-        let answered = !matches!(handshake, Ok(None));
-        let same_build = handshake
-            .ok()
-            .flatten()
-            .and_then(|r| r.get("version")?.as_str().map(|v| v == VERSION))
-            .unwrap_or(false);
-        let waiting = !same_build && std::time::Instant::now() < deadline;
-        if answered && !waiting {
-            if let Some(result) = round_trip(&stream, method, params.clone())? {
-                return Ok(result);
+        let in_time = std::time::Instant::now() < deadline;
+        if handshake["result"]["version"].as_str() == Some(VERSION) || !in_time {
+            match round_trip(&stream, method, params.clone()) {
+                Reply::Answered(response) => return result_of(response),
+                Reply::NotStarted => {}
+                Reply::Lost => {
+                    return Err(crate::error::KodexError::Other(format!(
+                        "the kodex actor exited while handling {method}; it may or may not have been applied"
+                    )))
+                }
             }
         }
         drop(stream);
-        if std::time::Instant::now() >= deadline {
-            return Err(crate::error::KodexError::Other(
-                "the kodex actor closed the connection unanswered".into(),
-            ));
+        if !in_time {
+            return Err(crate::error::KodexError::Other(format!(
+                "the kodex actor did not take {method}"
+            )));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -195,8 +237,8 @@ struct Requests {
 }
 
 impl Requests {
-    /// Claim a request slot; false once draining, so the request is left
-    /// unanswered for the client to resend to the next actor.
+    /// Claim a request slot; false once draining, so the request is refused
+    /// with `NOT_STARTED` for the client to send to the next actor.
     fn begin(&self) -> bool {
         let mut st = self.state.lock().unwrap();
         if st.0 {
@@ -385,7 +427,17 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, requests: &Requests
         if trimmed.is_empty() {
             continue;
         }
+        // Requests on one connection are handled one at a time, in order:
+        // after a refusal nothing later on it was started, and serve relies
+        // on that to resend them.
         if !requests.begin() {
+            let id = serde_json::from_str::<serde_json::Value>(trimmed)
+                .ok()
+                .and_then(|r| r.get("id").cloned())
+                .unwrap_or(serde_json::Value::Null);
+            let refusal = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                "code": NOT_STARTED, "message": "kodex actor exiting; not started"}});
+            let _ = writeln!(writer, "{refusal}");
             break;
         }
 
