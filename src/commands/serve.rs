@@ -16,8 +16,11 @@ pub fn serve(_graph_path: &Path) {
         .to_string_lossy()
         .to_string();
 
-    // Proxy: stdin → actor here, actor → stdout on the link's thread.
-    let link = std::sync::Arc::new(ActorLink::default());
+    // Proxy: stdin → actor here; the link writes to the actor on one
+    // thread and relays its responses to stdout on another.
+    let (out, requests) = std::sync::mpsc::channel();
+    let link = std::sync::Arc::new(ActorLink::new(out));
+    std::thread::spawn(move || write_requests(requests));
     let reader_link = link.clone();
     std::thread::spawn(move || reader_link.relay_responses());
 
@@ -54,20 +57,61 @@ pub fn serve(_graph_path: &Path) {
 /// The connection to the actor, which outlives any one actor: when an actor
 /// exits (idle timeout, or its executable was replaced) the link connects to
 /// a fresh one and resends every request the old one left unanswered.
-#[derive(Default)]
 struct ActorLink {
     state: std::sync::Mutex<LinkState>,
     request_sent: std::sync::Condvar,
 }
 
-#[derive(Default)]
 struct LinkState {
-    writer: Option<std::os::unix::net::UnixStream>,
     /// Requests forwarded but not answered, as (JSON id, line), in send order.
     pending: Vec<(String, String)>,
+    /// To `write_requests`, sent under this lock so its order matches
+    /// `pending`: a request is resent on a new connection or written to it,
+    /// never both.
+    out: std::sync::mpsc::Sender<Outgoing>,
+}
+
+/// What `write_requests` writes. No lock is held, and the relay thread
+/// never writes, so a blocked write cannot stop responses being read.
+enum Outgoing {
+    Request(String),
+    /// A new connection and the requests pending when it was made.
+    Connected(std::os::unix::net::UnixStream, Vec<String>),
+}
+
+/// Write requests to the current actor connection. A failed write shuts
+/// the connection, so the relay thread reconnects and resends.
+fn write_requests(requests: std::sync::mpsc::Receiver<Outgoing>) {
+    let mut writer: Option<std::os::unix::net::UnixStream> = None;
+    for msg in requests {
+        let lines = match msg {
+            Outgoing::Request(line) => vec![line],
+            Outgoing::Connected(w, resend) => {
+                writer = Some(w);
+                resend
+            }
+        };
+        if let Some(w) = writer.as_mut() {
+            let written = lines.iter().try_for_each(|l| writeln!(w, "{l}"));
+            if written.and_then(|_| w.flush()).is_err() {
+                let _ = w.shutdown(std::net::Shutdown::Both);
+                writer = None;
+            }
+        }
+    }
 }
 
 impl ActorLink {
+    fn new(out: std::sync::mpsc::Sender<Outgoing>) -> Self {
+        ActorLink {
+            state: std::sync::Mutex::new(LinkState {
+                pending: Vec::new(),
+                out,
+            }),
+            request_sent: std::sync::Condvar::new(),
+        }
+    }
+
     /// Forward one request. With no live connection it stays pending and
     /// goes out when the relay thread reconnects.
     fn send(&self, line: String) {
@@ -75,11 +119,7 @@ impl ActorLink {
         if let Some(id) = json_id(&line) {
             st.pending.push((id, line.clone()));
         }
-        if let Some(w) = st.writer.as_mut() {
-            if writeln!(w, "{line}").and_then(|_| w.flush()).is_err() {
-                st.writer = None;
-            }
-        }
+        let _ = st.out.send(Outgoing::Request(line));
         self.request_sent.notify_all();
     }
 
@@ -94,7 +134,6 @@ impl ActorLink {
                     let _ = std::io::stdout().flush();
                 }
             }
-            self.state.lock().unwrap().writer = None;
         }
     }
 
@@ -104,26 +143,30 @@ impl ActorLink {
     fn reconnect(&self) -> std::os::unix::net::UnixStream {
         loop {
             match kodex::actor::connect().and_then(|s| Ok((s.try_clone()?, s))) {
-                Ok((mut writer, stream)) => {
-                    let mut st = self.state.lock().unwrap();
-                    let resent = st
-                        .pending
-                        .iter()
-                        .try_for_each(|(_, line)| writeln!(writer, "{line}"));
-                    if resent.and_then(|_| writer.flush()).is_ok() {
-                        st.writer = Some(writer);
-                        return stream;
-                    }
+                Ok((writer, stream)) => {
+                    let st = self.state.lock().unwrap();
+                    let resend = st.pending.iter().map(|(_, line)| line.clone()).collect();
+                    let _ = st.out.send(Outgoing::Connected(writer, resend));
+                    return stream;
                 }
                 Err(e) => {
                     eprintln!("[kodex-serve] {e}");
-                    let mut st = self.state.lock().unwrap();
-                    for (id, _) in st.pending.drain(..) {
+                    let ids: Vec<String> = {
+                        let st = self.state.lock().unwrap();
+                        st.pending.iter().map(|(id, _)| id.clone()).collect()
+                    };
+                    for id in &ids {
                         println!(
                             r#"{{"jsonrpc":"2.0","error":{{"code":-32000,"message":"kodex actor unavailable"}},"id":{id}}}"#
                         );
                     }
                     let _ = std::io::stdout().flush();
+                    let mut st = self.state.lock().unwrap();
+                    for id in &ids {
+                        if let Some(i) = st.pending.iter().position(|(p, _)| p == id) {
+                            st.pending.remove(i);
+                        }
+                    }
                     while st.pending.is_empty() {
                         st = self.request_sent.wait(st).unwrap();
                     }

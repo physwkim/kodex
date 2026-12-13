@@ -331,3 +331,54 @@ fn cli_call_falls_back_to_an_actor_of_another_version_that_stays() {
         started.elapsed()
     );
 }
+
+#[test]
+fn serve_keeps_reading_while_a_large_request_is_being_written() {
+    let sb = Sandbox::new();
+    // A sequential actor: it answers request 2 with more than a socket
+    // buffer holds and reads request 3 only after that write completes.
+    let listener = UnixListener::bind(sb.sock()).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let body = match req["id"].as_u64() {
+                    Some(1) => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        String::new()
+                    }
+                    Some(2) => "x".repeat(4 << 20),
+                    _ => String::new(),
+                };
+                let reply = serde_json::json!({"jsonrpc": "2.0", "id": req["id"],
+                    "result": {"nodes": 0, "body": body}});
+                let _ = writeln!(writer, "{reply}");
+            }
+        }
+    });
+    let mut serve = Serve::start(&sb);
+    for (id, arg) in [
+        (1, String::new()),
+        (2, String::new()),
+        (3, "y".repeat(4 << 20)),
+    ] {
+        let req = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "graph_stats", "arguments": {"pad": arg}}});
+        writeln!(serve.stdin, "{req}").unwrap();
+    }
+    let mut ids: Vec<u64> = (0..3)
+        .map(|_| {
+            let line = serve
+                .lines
+                .recv_timeout(Duration::from_secs(10))
+                .expect("serve answered every request");
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(ids, [1, 2, 3]);
+}
