@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.13.4 (2026-12-14)
+
+Concurrent writers no longer lose each other's changes, and replacing the binary no longer cuts a running session off from the actor.
+
+- Every write to `kodex.db` is one read-modify-write inside a single `BEGIN IMMEDIATE` transaction, and a commit by any process invalidates the other processes' caches. Before, `kodex run`, the git hook, `forget`, `watch` and the actor's client threads each rewrote whole tables from their own snapshot, so one of two interleaved writes was lost.
+- `validate_knowledge`, `link_knowledge_to_nodes` and `learn` with related nodes store the linked node's body hash again. They stored an empty one, which turned off drift detection for those links.
+- After `cargo install` replaces the binary, `kodex serve` reconnects to a fresh actor and resends any request left unanswered, a CLI call waits for an actor of its own version, and the actor `kodex serve` starts is reaped when it exits.
+
+Sessions started before this upgrade run the old `kodex serve`; restart them once.
+
 ## v0.13.3 (2026-12-14)
 
 Claude memory sync now works and can run on every write. Before, the installed hook never fired, and running `kodex import` by hand appended every memory file again as new entries.
