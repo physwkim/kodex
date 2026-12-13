@@ -2599,3 +2599,112 @@ fn test_cache_not_served_after_another_process_commits() {
     assert!(cli_forget(home.path(), "gone").wait().unwrap().success());
     assert_eq!(titles(&db), ["kept"]);
 }
+
+/// Two disconnected triangles, a1-a2-a3 and b1-b2-b3.
+fn two_triangles() -> kodex::types::ExtractionResult {
+    let node = |id: &str| kodex::types::Node {
+        id: id.into(),
+        label: id.into(),
+        file_type: kodex::types::FileType::Code,
+        source_file: "p/x.rs".into(),
+        source_location: None,
+        confidence: None,
+        confidence_score: None,
+        community: None,
+        norm_label: None,
+        degree: None,
+        uuid: Some(format!("u-{id}")),
+        fingerprint: None,
+        logical_key: None,
+        body_hash: None,
+    };
+    let edge = |s: &str, t: &str| kodex::types::Edge {
+        source: s.into(),
+        target: t.into(),
+        relation: "calls".into(),
+        confidence: kodex::types::Confidence::EXTRACTED,
+        source_file: "p/x.rs".into(),
+        source_location: None,
+        confidence_score: None,
+        weight: 1.0,
+        original_src: None,
+        original_tgt: None,
+    };
+    let mut ext = kodex::types::ExtractionResult::default();
+    for t in ["a", "b"] {
+        let [x, y, z] = [1, 2, 3].map(|i| format!("{t}{i}"));
+        ext.nodes.extend([node(&x), node(&y), node(&z)]);
+        ext.edges.extend([edge(&x, &y), edge(&y, &z), edge(&z, &x)]);
+    }
+    ext
+}
+
+fn stored_communities(db: &std::path::Path) -> std::collections::HashMap<String, i64> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn.prepare("SELECT id, community FROM nodes").unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    rows
+}
+
+#[test]
+fn test_cluster_only_stores_the_recomputed_partition() {
+    let home = tempfile::TempDir::new().unwrap();
+    let db = home.path().join(".kodex/kodex.db");
+    seed(
+        &db,
+        &kodex::types::KodexData {
+            extraction: two_triangles(),
+            ..Default::default()
+        },
+    );
+    // Stale ids, as an older partition leaves them: both triangles in one.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE nodes SET community = 7", [])
+        .unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_kodex"))
+        .arg("cluster-only")
+        .arg(home.path())
+        .env("HOME", home.path())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let c = stored_communities(&db);
+    assert_eq!(c["a1"], c["a2"], "{c:?}");
+    assert_eq!(c["a1"], c["a3"], "{c:?}");
+    assert_eq!(c["b1"], c["b2"], "{c:?}");
+    assert_eq!(c["b1"], c["b3"], "{c:?}");
+    assert_ne!(c["a1"], c["b1"], "{c:?}");
+}
+
+#[test]
+fn test_graph_write_caches_the_partition_it_stores() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("kodex.db");
+    let mut ext = two_triangles();
+    for n in &mut ext.nodes {
+        n.community = Some(7);
+    }
+    seed(
+        &db,
+        &kodex::types::KodexData {
+            extraction: ext,
+            ..Default::default()
+        },
+    );
+    let cached: std::collections::HashMap<String, i64> = kodex::storage::load(&db)
+        .unwrap()
+        .extraction
+        .nodes
+        .into_iter()
+        .map(|n| (n.id, n.community.unwrap() as i64))
+        .collect();
+    let stored = stored_communities(&db);
+    assert_eq!(cached, stored);
+    assert_ne!(stored["a1"], stored["b1"], "{stored:?}");
+}

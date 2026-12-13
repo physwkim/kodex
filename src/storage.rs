@@ -59,7 +59,7 @@ pub fn write<T>(
             Txn::Commit(v) => v,
         };
         if scope == Scope::All {
-            write_graph_tables(conn, &data.extraction)?;
+            write_graph_tables(conn, &mut data.extraction)?;
         }
         write_knowledge_tables(conn, &data)?;
         written = Some((generation.map(str::to_string), data));
@@ -123,15 +123,20 @@ fn read_data(conn: &Connection, with_graph: bool) -> crate::error::Result<KodexD
 
 fn write_graph_tables(
     conn: &Connection,
-    extraction: &ExtractionResult,
+    extraction: &mut ExtractionResult,
 ) -> crate::error::Result<()> {
     conn.execute_batch("DELETE FROM nodes; DELETE FROM edges; DELETE FROM hyperedges;")?;
+    // Communities are always the partition of the graph written here: an id
+    // kept from an older partition would collide with the fresh ones.
     let communities = {
         let graph = crate::graph::build_from_extraction(extraction);
         crate::cluster::cluster(&graph)
     };
     let comm_map = crate::export::node_community_map(&communities);
-    write_nodes(conn, &extraction.nodes, &comm_map)?;
+    for n in &mut extraction.nodes {
+        n.community = Some(comm_map.get(&n.id).copied().unwrap_or(0));
+    }
+    write_nodes(conn, &extraction.nodes)?;
     write_edges(conn, &extraction.edges)?;
     write_hyperedges(conn, &extraction.hyperedges)?;
     conn.execute(
@@ -1647,11 +1652,7 @@ fn migrate_v0_to_v1(conn: &Connection) -> crate::error::Result<()> {
     Ok(())
 }
 
-fn write_nodes(
-    conn: &Connection,
-    nodes: &[crate::types::Node],
-    comm_map: &HashMap<String, usize>,
-) -> crate::error::Result<()> {
+fn write_nodes(conn: &Connection, nodes: &[crate::types::Node]) -> crate::error::Result<()> {
     let mut stmt = conn
         .prepare(
             "INSERT OR REPLACE INTO nodes (id,label,file_type,source_file,source_location,confidence,uuid,fingerprint,logical_key,body_hash,community) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
@@ -1669,9 +1670,7 @@ fn write_nodes(
             n.fingerprint.as_deref().unwrap_or(""),
             n.logical_key.as_deref().unwrap_or(""),
             n.body_hash.as_deref().unwrap_or(""),
-            n.community
-                .or_else(|| comm_map.get(&n.id).copied())
-                .unwrap_or(0) as i64,
+            n.community.unwrap_or(0) as i64,
         ])
         .map_err(|e| crate::error::KodexError::Other(format!("SQLite insert node: {e}")))?;
     }

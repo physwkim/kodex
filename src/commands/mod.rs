@@ -264,12 +264,24 @@ fn git_toplevel(p: &std::path::Path) -> Option<std::path::PathBuf> {
 
 pub fn cluster_only(_path: &Path) {
     let db = kodex::registry::global_db();
+    if !db.exists() {
+        eprintln!("No kodex.db found. Run `kodex run` first.");
+        return;
+    }
+    // Every graph write stores the partition of the graph it writes, so
+    // rewriting the graph tables is what re-clusters them.
+    if let Err(e) = kodex::storage::write(&db, kodex::storage::Scope::All, |_| {
+        Ok(kodex::storage::Txn::Commit(()))
+    }) {
+        eprintln!("  save error: {e}");
+        return;
+    }
     let graph = match load_graph(&db) {
         Some(g) => g,
         None => return,
     };
 
-    let communities = kodex::cluster::cluster(&graph);
+    let communities = kodex::serve::communities_from_graph(&graph);
     let cohesion = kodex::cluster::score_all(&graph, &communities);
     println!("Re-clustered: {} communities", communities.len());
     for (cid, nodes) in &communities {
@@ -279,14 +291,7 @@ pub fn cluster_only(_path: &Path) {
             nodes.len()
         );
     }
-
-    // Rewrite the graph tables from their current rows; knowledge is untouched.
-    match kodex::storage::write(&db, kodex::storage::Scope::All, |_| {
-        Ok(kodex::storage::Txn::Commit(()))
-    }) {
-        Ok(()) => println!("  saved to {}", db.display()),
-        Err(e) => eprintln!("  save error: {e}"),
-    }
+    println!("  saved to {}", db.display());
 }
 
 #[allow(unused_variables)]
