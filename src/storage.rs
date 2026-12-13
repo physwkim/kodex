@@ -1,6 +1,6 @@
 //! SQLite storage — single file for code graph + knowledge.
 //!
-//! All read/write goes through KodexData.
+//! All read/write goes through KodexData; every write goes through [`write`].
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -14,35 +14,138 @@ use crate::types::{
 
 // Core API
 
-pub fn save(path: &Path, data: &KodexData) -> crate::error::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Which tables a [`write`] reads and rewrites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Knowledge, links and review queue; `extraction` is left empty.
+    Knowledge,
+    /// Reads the graph too (node hashes, auto-links) but rewrites only the
+    /// knowledge tables, so a change to `extraction` is not written.
+    KnowledgeOverGraph,
+    /// Reads and rewrites every table.
+    All,
+}
+
+impl Scope {
+    fn reads_graph(self) -> bool {
+        self != Scope::Knowledge
     }
-    let conn = open_db(path)?;
-    conn.execute_batch("BEGIN")?;
-    // Clear and rewrite everything
-    conn.execute_batch(
-        "DELETE FROM nodes; DELETE FROM edges; DELETE FROM hyperedges;
-         DELETE FROM knowledge; DELETE FROM links; DELETE FROM review_queue;",
-    )?;
-    // Community detection
+}
+
+/// A [`write`] closure's verdict: commit its changes or leave the db as it was.
+pub enum Txn<T> {
+    Commit(T),
+    Rollback(T),
+}
+
+/// The only way to change the graph or knowledge tables. `f` gets the rows
+/// as they are on disk under the write lock (`BEGIN IMMEDIATE`) and its
+/// result is written in the same transaction, so no writer in any process
+/// can commit between this read and this write. An `Err` from `f` rolls
+/// back. `f` must not write the db itself: it would wait on its own lock.
+pub fn write<T>(
+    path: &Path,
+    scope: Scope,
+    f: impl FnOnce(&mut KodexData) -> crate::error::Result<Txn<T>>,
+) -> crate::error::Result<T> {
+    let mut written = None;
+    let (value, committed) = transact(path, |conn, generation| {
+        let mut data = match generation.and_then(|g| cache_get(path, g, scope.reads_graph())) {
+            Some(cached) => cached,
+            None => read_data(conn, scope.reads_graph())?,
+        };
+        let value = match f(&mut data)? {
+            Txn::Rollback(v) => return Ok(Txn::Rollback(v)),
+            Txn::Commit(v) => v,
+        };
+        if scope == Scope::All {
+            write_graph_tables(conn, &data.extraction)?;
+        }
+        write_knowledge_tables(conn, &data)?;
+        written = Some((generation.map(str::to_string), data));
+        Ok(Txn::Commit(value))
+    })?;
+    if let (Some(next), Some((before, data))) = (committed, written) {
+        if scope.reads_graph() {
+            cache_put(path, next, data);
+        } else if let Some(before) = before {
+            cache_advance(path, &before, next, data);
+        }
+    }
+    Ok(value)
+}
+
+/// The gate under [`write`]: holds the write lock from before the first read
+/// to the commit, and stores a fresh generation in the same transaction so
+/// no process serves a cache older than this commit.
+fn transact<T>(
+    path: &Path,
+    f: impl FnOnce(&Connection, Option<&str>) -> crate::error::Result<Txn<T>>,
+) -> crate::error::Result<(T, Option<String>)> {
+    let mut conn = open_db(path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let generation = read_generation(&tx)?;
+    match f(&tx, generation.as_deref())? {
+        Txn::Rollback(v) => Ok((v, None)),
+        Txn::Commit(v) => {
+            let next = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('generation',?1)",
+                params![next],
+            )?;
+            tx.commit()?;
+            Ok((v, Some(next)))
+        }
+    }
+}
+
+fn read_generation(conn: &Connection) -> crate::error::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key='generation'", [], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+fn read_data(conn: &Connection, with_graph: bool) -> crate::error::Result<KodexData> {
+    Ok(KodexData {
+        extraction: if with_graph {
+            read_extraction(conn)?
+        } else {
+            ExtractionResult::default()
+        },
+        knowledge: read_knowledge(conn)?,
+        links: read_links(conn)?,
+        review_queue: read_review_queue(conn)?,
+    })
+}
+
+fn write_graph_tables(
+    conn: &Connection,
+    extraction: &ExtractionResult,
+) -> crate::error::Result<()> {
+    conn.execute_batch("DELETE FROM nodes; DELETE FROM edges; DELETE FROM hyperedges;")?;
     let communities = {
-        let graph = crate::graph::build_from_extraction(&data.extraction);
+        let graph = crate::graph::build_from_extraction(extraction);
         crate::cluster::cluster(&graph)
     };
     let comm_map = crate::export::node_community_map(&communities);
-    write_nodes(&conn, &data.extraction.nodes, &comm_map)?;
-    write_edges(&conn, &data.extraction.edges)?;
-    write_hyperedges(&conn, &data.extraction.hyperedges)?;
-    write_knowledge(&conn, &data.knowledge)?;
-    write_links(&conn, &data.links)?;
-    write_review_queue(&conn, &data.review_queue)?;
+    write_nodes(conn, &extraction.nodes, &comm_map)?;
+    write_edges(conn, &extraction.edges)?;
+    write_hyperedges(conn, &extraction.hyperedges)?;
     conn.execute(
         "INSERT OR REPLACE INTO meta(key,value) VALUES('version',?1)",
         params![CURRENT_VERSION],
     )?;
-    conn.execute_batch("COMMIT")?;
-    cache_put(path, data);
+    Ok(())
+}
+
+fn write_knowledge_tables(conn: &Connection, data: &KodexData) -> crate::error::Result<()> {
+    conn.execute_batch("DELETE FROM knowledge; DELETE FROM links; DELETE FROM review_queue;")?;
+    write_knowledge(conn, &data.knowledge)?;
+    write_links(conn, &data.links)?;
+    write_review_queue(conn, &data.review_queue)?;
     Ok(())
 }
 
@@ -52,73 +155,49 @@ pub fn set_evidence_if_empty(path: &Path, uuid: &str, evidence: &str) -> crate::
     if !path.exists() || evidence.is_empty() {
         return Ok(());
     }
-    let conn = open_db(path)?;
-    conn.execute(
-        "UPDATE knowledge SET evidence = ?1 WHERE uuid = ?2 AND (evidence IS NULL OR evidence = '')",
-        params![evidence, uuid],
-    )
-    .map_err(|e| crate::error::KodexError::Other(format!("SQLite set_evidence: {e}")))?;
-    cache_remove(path);
+    transact(path, |conn, _| {
+        conn.execute(
+            "UPDATE knowledge SET evidence = ?1 WHERE uuid = ?2 AND (evidence IS NULL OR evidence = '')",
+            params![evidence, uuid],
+        )
+        .map_err(|e| crate::error::KodexError::Other(format!("SQLite set_evidence: {e}")))?;
+        Ok(Txn::Commit(()))
+    })?;
     Ok(())
 }
 
 /// Increment fetch_count + last_fetched + nudge confidence for the given UUIDs.
 /// Direct UPDATE (no full rewrite) — cheap to call on every recall. Confidence
-/// bump is small (+0.005) and capped at 0.95. Cache is invalidated.
+/// bump is small (+0.005) and capped at 0.95.
 pub fn bump_fetch_counters(path: &Path, uuids: &[String]) -> crate::error::Result<()> {
     if uuids.is_empty() || !path.exists() {
         return Ok(());
     }
-    let conn = open_db(path)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let mut stmt = conn
-        .prepare(
-            "UPDATE knowledge SET fetch_count = fetch_count + 1, last_fetched = ?1, \
-             confidence = MIN(0.95, confidence + 0.005) WHERE uuid = ?2",
-        )
-        .map_err(|e| crate::error::KodexError::Other(format!("SQLite prepare bump: {e}")))?;
-    for uuid in uuids {
-        stmt.execute(params![now, uuid])
-            .map_err(|e| crate::error::KodexError::Other(format!("SQLite bump: {e}")))?;
-    }
-    cache_remove(path);
-    Ok(())
-}
-
-/// Save only knowledge/links/review_queue — true incremental, no graph rebuild.
-pub fn save_knowledge_only(path: &Path, data: &KodexData) -> crate::error::Result<()> {
-    if !path.exists() {
-        return save(path, data);
-    }
-    let conn = open_db(path)?;
-    conn.execute_batch("BEGIN")?;
-    conn.execute_batch("DELETE FROM knowledge; DELETE FROM links; DELETE FROM review_queue;")?;
-    write_knowledge(&conn, &data.knowledge)?;
-    write_links(&conn, &data.links)?;
-    write_review_queue(&conn, &data.review_queue)?;
-    conn.execute_batch("COMMIT")?;
-    // Update cache
-    if let Some(mut cached) = cache_get(path) {
-        cached.knowledge = data.knowledge.clone();
-        cached.links = data.links.clone();
-        cached.review_queue = data.review_queue.clone();
-        cache_put(path, &cached);
-    }
+    transact(path, |conn, _| {
+        let mut stmt = conn
+            .prepare(
+                "UPDATE knowledge SET fetch_count = fetch_count + 1, last_fetched = ?1, \
+                 confidence = MIN(0.95, confidence + 0.005) WHERE uuid = ?2",
+            )
+            .map_err(|e| crate::error::KodexError::Other(format!("SQLite prepare bump: {e}")))?;
+        for uuid in uuids {
+            stmt.execute(params![now, uuid])
+                .map_err(|e| crate::error::KodexError::Other(format!("SQLite bump: {e}")))?;
+        }
+        Ok(Txn::Commit(()))
+    })?;
     Ok(())
 }
 
 /// Load only knowledge/links/review_queue — skips nodes/edges for memory efficiency.
 pub fn load_knowledge_only(path: &Path) -> crate::error::Result<KodexData> {
-    let conn = open_db(path)?;
-    Ok(KodexData {
-        extraction: ExtractionResult::default(),
-        knowledge: read_knowledge(&conn)?,
-        links: read_links(&conn)?,
-        review_queue: read_review_queue(&conn)?,
-    })
+    let mut conn = open_db(path)?;
+    let tx = conn.transaction()?;
+    read_data(&tx, false)
 }
 
 /// Current storage format version.
@@ -135,10 +214,28 @@ const MAX_CACHE_ENTRIES: usize = 2;
 /// Max estimated cache size in bytes.
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-static CACHE: Mutex<Option<HashMap<std::path::PathBuf, KodexData>>> = Mutex::new(None);
+/// Each entry is the db's full contents at the generation it is keyed by;
+/// it is served only while the db still holds that generation.
+type CacheMap = HashMap<std::path::PathBuf, (String, KodexData)>;
 
-fn cache_get(path: &Path) -> Option<KodexData> {
-    CACHE.lock().ok()?.as_ref()?.get(path).cloned()
+static CACHE: Mutex<Option<CacheMap>> = Mutex::new(None);
+
+fn cache_get(path: &Path, generation: &str, with_graph: bool) -> Option<KodexData> {
+    let guard = CACHE.lock().ok()?;
+    let (cached_gen, data) = guard.as_ref()?.get(path)?;
+    if cached_gen != generation {
+        return None;
+    }
+    Some(if with_graph {
+        data.clone()
+    } else {
+        KodexData {
+            extraction: ExtractionResult::default(),
+            knowledge: data.knowledge.clone(),
+            links: data.links.clone(),
+            review_queue: data.review_queue.clone(),
+        }
+    })
 }
 
 fn estimate_size(data: &KodexData) -> usize {
@@ -148,7 +245,7 @@ fn estimate_size(data: &KodexData) -> usize {
         + data.links.len() * 128
 }
 
-fn cache_put(path: &Path, data: &KodexData) {
+fn cache_put(path: &Path, generation: String, data: KodexData) {
     if let Ok(mut guard) = CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(path) {
@@ -156,16 +253,31 @@ fn cache_put(path: &Path, data: &KodexData) {
                 map.remove(&oldest);
             }
         }
-        let new_size = estimate_size(data);
-        let total: usize = map.values().map(estimate_size).sum();
+        let new_size = estimate_size(&data);
+        let total: usize = map.values().map(|(_, d)| estimate_size(d)).sum();
         if total + new_size > MAX_CACHE_BYTES {
             map.clear();
         }
-        map.insert(path.to_path_buf(), data.clone());
+        map.insert(path.to_path_buf(), (generation, data));
     }
 }
 
-/// Invalidate cache for a specific path (call after external modification).
+/// After a knowledge-only commit moved the db from `before` to `next`, carry
+/// a cache entry still at `before` forward: its graph is unchanged.
+fn cache_advance(path: &Path, before: &str, next: String, knowledge: KodexData) {
+    if let Ok(mut guard) = CACHE.lock() {
+        if let Some((cached_gen, data)) = guard.as_mut().and_then(|m| m.get_mut(path)) {
+            if cached_gen == before {
+                *cached_gen = next;
+                data.knowledge = knowledge.knowledge;
+                data.links = knowledge.links;
+                data.review_queue = knowledge.review_queue;
+            }
+        }
+    }
+}
+
+/// Drop the cache for a path (frees memory; a stale entry is never served).
 pub fn cache_remove(path: &Path) {
     if let Ok(mut guard) = CACHE.lock() {
         if let Some(map) = guard.as_mut() {
@@ -175,22 +287,17 @@ pub fn cache_remove(path: &Path) {
 }
 
 pub fn load(path: &Path) -> crate::error::Result<KodexData> {
-    if let Some(cached) = cache_get(path) {
+    let mut conn = open_db(path)?;
+    // One read snapshot, so the generation names exactly the rows read.
+    let tx = conn.transaction()?;
+    let generation = read_generation(&tx)?;
+    if let Some(cached) = generation.as_deref().and_then(|g| cache_get(path, g, true)) {
         return Ok(cached);
     }
-    let data = load_from_disk(path)?;
-    cache_put(path, &data);
-    Ok(data)
-}
-
-fn load_from_disk(path: &Path) -> crate::error::Result<KodexData> {
-    let conn = open_db(path)?;
-    let data = KodexData {
-        extraction: read_extraction(&conn)?,
-        knowledge: read_knowledge(&conn)?,
-        links: read_links(&conn)?,
-        review_queue: read_review_queue(&conn)?,
-    };
+    let data = read_data(&tx, true)?;
+    if let Some(generation) = generation {
+        cache_put(path, generation, data.clone());
+    }
     Ok(data)
 }
 
@@ -205,23 +312,10 @@ pub fn save_db(
     path: &Path,
 ) -> crate::error::Result<()> {
     let extraction = graph_to_extraction(graph);
-    let existing = if path.exists() { load(path).ok() } else { None };
-    let data = KodexData {
-        extraction,
-        knowledge: existing
-            .as_ref()
-            .map(|d| d.knowledge.clone())
-            .unwrap_or_default(),
-        links: existing
-            .as_ref()
-            .map(|d| d.links.clone())
-            .unwrap_or_default(),
-        review_queue: existing
-            .as_ref()
-            .map(|d| d.review_queue.clone())
-            .unwrap_or_default(),
-    };
-    save(path, &data)
+    write(path, Scope::All, |data| {
+        data.extraction = extraction;
+        Ok(Txn::Commit(()))
+    })
 }
 
 pub fn load_db(path: &Path) -> crate::error::Result<KodexGraph> {
@@ -271,128 +365,129 @@ pub fn append_knowledge_with_uuid(
     related_nodes: Option<&[String]>,
     tags: &[String],
 ) -> crate::error::Result<String> {
-    let mut data = if !db_path.exists() {
+    if !db_path.exists() {
         return Err(crate::error::KodexError::Other(
             "Database does not exist. Run `kodex run` first.".to_string(),
         ));
-    } else if related_nodes.is_some() || knowledge_uuid.is_some() {
-        load_knowledge_only(db_path)?
+    }
+    let scope = if related_nodes.is_some() || knowledge_uuid.is_some() {
+        Scope::Knowledge
     } else {
-        load(db_path)?
+        Scope::KnowledgeOverGraph
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-
-    if let Some(uuid) = knowledge_uuid {
-        if !data.knowledge.iter().any(|k| k.uuid == uuid) {
-            return Err(crate::error::KodexError::Other(format!(
-                "Knowledge UUID not found: {uuid}. Use uuid=None to create new entry."
-            )));
-        }
-    }
-    let existing =
-        knowledge_uuid.and_then(|uuid| data.knowledge.iter_mut().find(|k| k.uuid == uuid));
-    let k_uuid = if let Some(entry) = existing {
-        entry.observations += 1;
-        entry.confidence = 1.0 - (1.0 - entry.confidence) * 0.8;
-        entry.updated_at = now;
-        if !title.is_empty() {
-            entry.title = title.to_string();
-        }
-        if !knowledge_type.is_empty() {
-            entry.knowledge_type = knowledge_type.to_string();
-        }
-        if !description.is_empty() && entry.description != description {
-            entry.description = format!("{}\n---\n{}", entry.description, description);
-        }
-        for tag in tags {
-            if !entry.tags.contains(tag) {
-                entry.tags.push(tag.clone());
+    write(db_path, scope, |data| {
+        if let Some(uuid) = knowledge_uuid {
+            if !data.knowledge.iter().any(|k| k.uuid == uuid) {
+                return Err(crate::error::KodexError::Other(format!(
+                    "Knowledge UUID not found: {uuid}. Use uuid=None to create new entry."
+                )));
             }
         }
-        entry.uuid.clone()
-    } else {
-        let new_uuid = uuid::Uuid::new_v4().to_string();
-        let inferred_source = if tags.iter().any(|t| t == "imported") {
-            "imported"
+        let existing =
+            knowledge_uuid.and_then(|uuid| data.knowledge.iter_mut().find(|k| k.uuid == uuid));
+        let k_uuid = if let Some(entry) = existing {
+            entry.observations += 1;
+            entry.confidence = 1.0 - (1.0 - entry.confidence) * 0.8;
+            entry.updated_at = now;
+            if !title.is_empty() {
+                entry.title = title.to_string();
+            }
+            if !knowledge_type.is_empty() {
+                entry.knowledge_type = knowledge_type.to_string();
+            }
+            if !description.is_empty() && entry.description != description {
+                entry.description = format!("{}\n---\n{}", entry.description, description);
+            }
+            for tag in tags {
+                if !entry.tags.contains(tag) {
+                    entry.tags.push(tag.clone());
+                }
+            }
+            entry.uuid.clone()
         } else {
-            "agent"
-        };
-        data.knowledge.push(KnowledgeEntry {
-            uuid: new_uuid.clone(),
-            title: title.to_string(),
-            knowledge_type: knowledge_type.to_string(),
-            description: description.to_string(),
-            confidence,
-            observations: 1,
-            tags: tags.to_vec(),
-            scope: String::new(),
-            status: "active".to_string(),
-            source: inferred_source.to_string(),
-            last_validated_at: 0,
-            applies_when: String::new(),
-            supersedes: String::new(),
-            superseded_by: String::new(),
-            evidence: String::new(),
-            created_at: now,
-            updated_at: now,
-            author: String::new(),
-            trigger: String::new(),
-            fetch_count: 0,
-            last_fetched: 0,
-        });
-        new_uuid
-    };
-
-    // Auto-link
-    let auto_linked = if related_nodes.is_none() && knowledge_uuid.is_none() {
-        auto_link_knowledge(&data, &k_uuid, title, description, now)
-    } else {
-        vec![]
-    };
-    if !auto_linked.is_empty() {
-        data.links.extend(auto_linked);
-    }
-    // Auto-link to similar existing knowledge entries (cluster discovery).
-    if knowledge_uuid.is_none() {
-        let kk_links = auto_link_knowledge_to_knowledge(
-            &data,
-            &k_uuid,
-            title,
-            description,
-            knowledge_type,
-            tags,
-            now,
-        );
-        if !kk_links.is_empty() {
-            data.links.extend(kk_links);
-        }
-    }
-
-    if let Some(nodes) = related_nodes {
-        data.links
-            .retain(|l| l.knowledge_uuid != k_uuid || l.is_knowledge_link());
-        for node_ref in nodes {
-            let linked_bh = data.node_body_hash(node_ref);
-            let linked_lk = data.node_logical_key(node_ref);
-            data.links.push(KnowledgeLink {
-                knowledge_uuid: k_uuid.clone(),
-                node_uuid: node_ref.clone(),
-                relation: "related_to".to_string(),
-                target_type: String::new(),
-                confidence: 1.0,
+            let new_uuid = uuid::Uuid::new_v4().to_string();
+            let inferred_source = if tags.iter().any(|t| t == "imported") {
+                "imported"
+            } else {
+                "agent"
+            };
+            data.knowledge.push(KnowledgeEntry {
+                uuid: new_uuid.clone(),
+                title: title.to_string(),
+                knowledge_type: knowledge_type.to_string(),
+                description: description.to_string(),
+                confidence,
+                observations: 1,
+                tags: tags.to_vec(),
+                scope: String::new(),
+                status: "active".to_string(),
+                source: inferred_source.to_string(),
+                last_validated_at: 0,
+                applies_when: String::new(),
+                supersedes: String::new(),
+                superseded_by: String::new(),
+                evidence: String::new(),
                 created_at: now,
-                linked_body_hash: linked_bh,
-                linked_logical_key: linked_lk,
-                source: "agent".to_string(),
-                ..Default::default()
+                updated_at: now,
+                author: String::new(),
+                trigger: String::new(),
+                fetch_count: 0,
+                last_fetched: 0,
             });
+            new_uuid
+        };
+
+        // Auto-link
+        let auto_linked = if related_nodes.is_none() && knowledge_uuid.is_none() {
+            auto_link_knowledge(data, &k_uuid, title, description, now)
+        } else {
+            vec![]
+        };
+        if !auto_linked.is_empty() {
+            data.links.extend(auto_linked);
         }
-    }
-    save_knowledge_only(db_path, &data)?;
-    Ok(k_uuid)
+        // Auto-link to similar existing knowledge entries (cluster discovery).
+        if knowledge_uuid.is_none() {
+            let kk_links = auto_link_knowledge_to_knowledge(
+                data,
+                &k_uuid,
+                title,
+                description,
+                knowledge_type,
+                tags,
+                now,
+            );
+            if !kk_links.is_empty() {
+                data.links.extend(kk_links);
+            }
+        }
+
+        if let Some(nodes) = related_nodes {
+            data.links
+                .retain(|l| l.knowledge_uuid != k_uuid || l.is_knowledge_link());
+            for node_ref in nodes {
+                let linked_bh = data.node_body_hash(node_ref);
+                let linked_lk = data.node_logical_key(node_ref);
+                data.links.push(KnowledgeLink {
+                    knowledge_uuid: k_uuid.clone(),
+                    node_uuid: node_ref.clone(),
+                    relation: "related_to".to_string(),
+                    target_type: String::new(),
+                    confidence: 1.0,
+                    created_at: now,
+                    linked_body_hash: linked_bh,
+                    linked_logical_key: linked_lk,
+                    source: "agent".to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(Txn::Commit(k_uuid))
+    })
 }
 
 /// One Claude Code memory file, as `kodex import` mirrors it.
@@ -434,123 +529,125 @@ pub fn sync_imported_memories(
     memories: &[ImportedMemory],
     unreadable: &[String],
 ) -> crate::error::Result<MemorySyncReport> {
-    let mut data = load(db_path)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut report = MemorySyncReport::default();
+    write(db_path, Scope::KnowledgeOverGraph, |data| {
+        let mut report = MemorySyncReport::default();
 
-    let mut by_file: HashMap<String, usize> = HashMap::new();
-    let mut legacy: HashMap<String, std::collections::VecDeque<usize>> = HashMap::new();
-    for (i, k) in data.knowledge.iter().enumerate() {
-        if !k.tags.iter().any(|t| t == MEMORY_TAG) {
-            continue;
-        }
-        match k
-            .tags
-            .iter()
-            .find(|t| t.starts_with(MEMORY_FILE_TAG_PREFIX))
-        {
-            Some(t) => {
-                by_file.insert(t.clone(), i);
+        let mut by_file: HashMap<String, usize> = HashMap::new();
+        let mut legacy: HashMap<String, std::collections::VecDeque<usize>> = HashMap::new();
+        for (i, k) in data.knowledge.iter().enumerate() {
+            if !k.tags.iter().any(|t| t == MEMORY_TAG) {
+                continue;
             }
-            None => legacy.entry(k.title.clone()).or_default().push_back(i),
+            match k
+                .tags
+                .iter()
+                .find(|t| t.starts_with(MEMORY_FILE_TAG_PREFIX))
+            {
+                Some(t) => {
+                    by_file.insert(t.clone(), i);
+                }
+                None => legacy.entry(k.title.clone()).or_default().push_back(i),
+            }
         }
-    }
 
-    let mut keep = vec![false; data.knowledge.len()];
-    for source in unreadable {
-        if let Some(&i) = by_file.get(&memory_file_tag(source)) {
+        let mut keep = vec![false; data.knowledge.len()];
+        for source in unreadable {
+            if let Some(&i) = by_file.get(&memory_file_tag(source)) {
+                keep[i] = true;
+            }
+        }
+
+        let mut to_add = Vec::new();
+        for m in memories {
+            let file_tag = memory_file_tag(&m.source);
+            let mut tags = m.tags.clone();
+            tags.push(file_tag.clone());
+            let existing = by_file
+                .get(&file_tag)
+                .copied()
+                .or_else(|| legacy.get_mut(&m.title).and_then(|v| v.pop_front()));
+            let Some(i) = existing else {
+                to_add.push((m, tags));
+                continue;
+            };
             keep[i] = true;
+            let k = &mut data.knowledge[i];
+            if k.title == m.title
+                && k.knowledge_type == m.knowledge_type
+                && k.description == m.description
+                && k.tags == tags
+            {
+                report.unchanged += 1;
+            } else {
+                k.title = m.title.clone();
+                k.knowledge_type = m.knowledge_type.clone();
+                k.description = m.description.clone();
+                k.tags = tags;
+                k.updated_at = now;
+                report.updated += 1;
+            }
         }
-    }
 
-    let mut to_add = Vec::new();
-    for m in memories {
-        let file_tag = memory_file_tag(&m.source);
-        let mut tags = m.tags.clone();
-        tags.push(file_tag.clone());
-        let existing = by_file
-            .get(&file_tag)
-            .copied()
-            .or_else(|| legacy.get_mut(&m.title).and_then(|v| v.pop_front()));
-        let Some(i) = existing else {
-            to_add.push((m, tags));
-            continue;
-        };
-        keep[i] = true;
-        let k = &mut data.knowledge[i];
-        if k.title == m.title
-            && k.knowledge_type == m.knowledge_type
-            && k.description == m.description
-            && k.tags == tags
-        {
-            report.unchanged += 1;
+        // Remove before adding so new entries do not auto-link to stale ones.
+        let removed: std::collections::HashSet<String> = data
+            .knowledge
+            .iter()
+            .zip(&keep)
+            .filter(|(k, kept)| !**kept && k.tags.iter().any(|t| t == MEMORY_TAG))
+            .map(|(k, _)| k.uuid.clone())
+            .collect();
+        if !removed.is_empty() {
+            data.knowledge.retain(|k| !removed.contains(&k.uuid));
+            data.links.retain(|l| {
+                !removed.contains(&l.knowledge_uuid)
+                    && !(l.is_knowledge_link() && removed.contains(&l.node_uuid))
+            });
+            data.review_queue
+                .retain(|r| !removed.contains(&r.knowledge_uuid));
+            report.removed = removed.len();
+        }
+
+        for (m, tags) in to_add {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            data.knowledge.push(KnowledgeEntry {
+                uuid: uuid.clone(),
+                title: m.title.clone(),
+                knowledge_type: m.knowledge_type.clone(),
+                description: m.description.clone(),
+                confidence: 0.7,
+                observations: 1,
+                tags: tags.clone(),
+                status: "active".to_string(),
+                source: "imported".to_string(),
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            });
+            let node_links = auto_link_knowledge(data, &uuid, &m.title, &m.description, now);
+            data.links.extend(node_links);
+            let kk_links = auto_link_knowledge_to_knowledge(
+                data,
+                &uuid,
+                &m.title,
+                &m.description,
+                &m.knowledge_type,
+                &tags,
+                now,
+            );
+            data.links.extend(kk_links);
+            report.added += 1;
+        }
+
+        if report.added + report.updated + report.removed > 0 {
+            Ok(Txn::Commit(report))
         } else {
-            k.title = m.title.clone();
-            k.knowledge_type = m.knowledge_type.clone();
-            k.description = m.description.clone();
-            k.tags = tags;
-            k.updated_at = now;
-            report.updated += 1;
+            Ok(Txn::Rollback(report))
         }
-    }
-
-    // Remove before adding so new entries do not auto-link to stale ones.
-    let removed: std::collections::HashSet<String> = data
-        .knowledge
-        .iter()
-        .zip(&keep)
-        .filter(|(k, kept)| !**kept && k.tags.iter().any(|t| t == MEMORY_TAG))
-        .map(|(k, _)| k.uuid.clone())
-        .collect();
-    if !removed.is_empty() {
-        data.knowledge.retain(|k| !removed.contains(&k.uuid));
-        data.links.retain(|l| {
-            !removed.contains(&l.knowledge_uuid)
-                && !(l.is_knowledge_link() && removed.contains(&l.node_uuid))
-        });
-        data.review_queue
-            .retain(|r| !removed.contains(&r.knowledge_uuid));
-        report.removed = removed.len();
-    }
-
-    for (m, tags) in to_add {
-        let uuid = uuid::Uuid::new_v4().to_string();
-        data.knowledge.push(KnowledgeEntry {
-            uuid: uuid.clone(),
-            title: m.title.clone(),
-            knowledge_type: m.knowledge_type.clone(),
-            description: m.description.clone(),
-            confidence: 0.7,
-            observations: 1,
-            tags: tags.clone(),
-            status: "active".to_string(),
-            source: "imported".to_string(),
-            created_at: now,
-            updated_at: now,
-            ..Default::default()
-        });
-        let node_links = auto_link_knowledge(&data, &uuid, &m.title, &m.description, now);
-        data.links.extend(node_links);
-        let kk_links = auto_link_knowledge_to_knowledge(
-            &data,
-            &uuid,
-            &m.title,
-            &m.description,
-            &m.knowledge_type,
-            &tags,
-            now,
-        );
-        data.links.extend(kk_links);
-        report.added += 1;
-    }
-
-    if report.added + report.updated + report.removed > 0 {
-        save_knowledge_only(db_path, &data)?;
-    }
-    Ok(report)
+    })
 }
 
 #[allow(clippy::type_complexity)]
@@ -591,38 +688,38 @@ pub fn forget_knowledge(
     if !db_path.exists() {
         return Ok(0);
     }
-    let mut data = load_knowledge_only(db_path)?;
-    let before = data.knowledge.len();
-    let remove_uuids: Vec<String> = data
-        .knowledge
-        .iter()
-        .filter(|k| {
-            title_match.map(|m| k.title.contains(m)).unwrap_or(true)
-                && type_match.map(|m| k.knowledge_type == m).unwrap_or(true)
-                && project_match
-                    .map(|m| k.description.contains(m))
-                    .unwrap_or(true)
-                && below_confidence.map(|c| k.confidence < c).unwrap_or(true)
-        })
-        .filter(|_| {
-            title_match.is_some()
-                || type_match.is_some()
-                || project_match.is_some()
-                || below_confidence.is_some()
-        })
-        .map(|k| k.uuid.clone())
-        .collect();
-    if remove_uuids.is_empty() {
-        return Ok(0);
-    }
-    data.knowledge.retain(|k| !remove_uuids.contains(&k.uuid));
-    data.links.retain(|l| {
-        let source_removed = remove_uuids.contains(&l.knowledge_uuid);
-        let target_removed = l.is_knowledge_link() && remove_uuids.contains(&l.node_uuid);
-        !source_removed && !target_removed
-    });
-    save_knowledge_only(db_path, &data)?;
-    Ok(before - data.knowledge.len())
+    write(db_path, Scope::Knowledge, |data| {
+        let before = data.knowledge.len();
+        let remove_uuids: Vec<String> = data
+            .knowledge
+            .iter()
+            .filter(|k| {
+                title_match.map(|m| k.title.contains(m)).unwrap_or(true)
+                    && type_match.map(|m| k.knowledge_type == m).unwrap_or(true)
+                    && project_match
+                        .map(|m| k.description.contains(m))
+                        .unwrap_or(true)
+                    && below_confidence.map(|c| k.confidence < c).unwrap_or(true)
+            })
+            .filter(|_| {
+                title_match.is_some()
+                    || type_match.is_some()
+                    || project_match.is_some()
+                    || below_confidence.is_some()
+            })
+            .map(|k| k.uuid.clone())
+            .collect();
+        if remove_uuids.is_empty() {
+            return Ok(Txn::Rollback(0));
+        }
+        data.knowledge.retain(|k| !remove_uuids.contains(&k.uuid));
+        data.links.retain(|l| {
+            let source_removed = remove_uuids.contains(&l.knowledge_uuid);
+            let target_removed = l.is_knowledge_link() && remove_uuids.contains(&l.node_uuid);
+            !source_removed && !target_removed
+        });
+        Ok(Txn::Commit(before - data.knowledge.len()))
+    })
 }
 
 // Project operations
@@ -662,100 +759,88 @@ pub fn merge_project_force(
     new_extraction: &ExtractionResult,
     force_shrink: bool,
 ) -> crate::error::Result<()> {
-    // No early `cache_remove` here. Two reasons:
-    // (a) on success, the trailing `save(...)` calls `cache_put` which fully
-    //     overwrites whatever was in the cache — pre-clearing is redundant.
-    // (b) on early-return paths (shrink-guard rejection below), pre-clearing
-    //     evicts a still-valid cache entry, forcing the next reader to take
-    //     a disk hit for state that didn't actually change.
-    // Cache invalidation belongs in functions that mutate via raw SQL without
-    // going through `load → mutate → save` (e.g. `bump_fetch_counters`,
-    // `set_evidence_if_empty`), not here.
-    let mut data = if db_path.exists() {
-        load(db_path)?
-    } else {
-        KodexData::default()
-    };
-    let old_project_nodes: Vec<_> = data
-        .extraction
-        .nodes
-        .iter()
-        .filter(|n| n.source_file.starts_with(project_name))
-        .cloned()
-        .collect();
+    write(db_path, Scope::All, |data| {
+        let old_project_nodes: Vec<_> = data
+            .extraction
+            .nodes
+            .iter()
+            .filter(|n| n.source_file.starts_with(project_name))
+            .cloned()
+            .collect();
 
-    // Shrink guard (mirrors graphify's pre-write check): if the new extraction
-    // retains less than `SHRINK_GUARD_MIN_RETAINED_RATIO` of the previously-
-    // stored nodes for this project, refuse the save. Massive drops almost
-    // always signal an extraction failure (parser crash, dep change, partial
-    // run) rather than a real codebase shrink — better surfaced than silently
-    // overwriting a healthy graph. Pass `force_shrink=true` (or set
-    // `KODEX_FORCE_SHRINK=1` for the env-driven entry) for legitimate cases:
-    // mass file deletion, project rename, intentional pruning.
-    let old_n = old_project_nodes.len();
-    let new_n = new_extraction.nodes.len();
-    if !force_shrink && old_n > SHRINK_GUARD_MIN_OLD_NODES {
-        let retained = new_n as f64 / old_n.max(1) as f64;
-        if retained < SHRINK_GUARD_MIN_RETAINED_RATIO {
-            let max_loss_pct = ((1.0 - SHRINK_GUARD_MIN_RETAINED_RATIO) * 100.0) as u32;
-            return Err(crate::error::KodexError::Other(format!(
-                "shrink guard: project '{project_name}' would drop from {old_n} → {new_n} \
+        // Shrink guard (mirrors graphify's pre-write check): if the new extraction
+        // retains less than `SHRINK_GUARD_MIN_RETAINED_RATIO` of the previously-
+        // stored nodes for this project, refuse the save. Massive drops almost
+        // always signal an extraction failure (parser crash, dep change, partial
+        // run) rather than a real codebase shrink — better surfaced than silently
+        // overwriting a healthy graph. Pass `force_shrink=true` (or set
+        // `KODEX_FORCE_SHRINK=1` for the env-driven entry) for legitimate cases:
+        // mass file deletion, project rename, intentional pruning.
+        let old_n = old_project_nodes.len();
+        let new_n = new_extraction.nodes.len();
+        if !force_shrink && old_n > SHRINK_GUARD_MIN_OLD_NODES {
+            let retained = new_n as f64 / old_n.max(1) as f64;
+            if retained < SHRINK_GUARD_MIN_RETAINED_RATIO {
+                let max_loss_pct = ((1.0 - SHRINK_GUARD_MIN_RETAINED_RATIO) * 100.0) as u32;
+                return Err(crate::error::KodexError::Other(format!(
+                    "shrink guard: project '{project_name}' would drop from {old_n} → {new_n} \
                  nodes (>{max_loss_pct}% loss). Refusing to overwrite. Re-run with \
                  KODEX_FORCE_SHRINK=1 if this is intentional (e.g. you deleted source files); \
                  otherwise investigate extraction errors before saving."
-            )));
+                )));
+            }
         }
-    }
 
-    data.extraction
-        .nodes
-        .retain(|n| !n.source_file.starts_with(project_name));
-    data.extraction
-        .edges
-        .retain(|e| !e.source_file.starts_with(project_name));
-    let mut new_nodes = new_extraction.nodes.clone();
-    crate::fingerprint::assign_stable_ids(&old_project_nodes, &mut new_nodes);
-    data.extraction.nodes.extend(new_nodes);
-    data.extraction.edges.extend(new_extraction.edges.clone());
-    let valid_node_uuids: std::collections::HashSet<&str> = data
-        .extraction
-        .nodes
-        .iter()
-        .filter_map(|n| n.uuid.as_deref())
-        .collect();
-    data.links.retain(|l| {
-        l.is_knowledge_link()
-            || valid_node_uuids.contains(l.node_uuid.as_str())
-            || l.node_uuid.is_empty()
-    });
-    save(db_path, &data)
+        data.extraction
+            .nodes
+            .retain(|n| !n.source_file.starts_with(project_name));
+        data.extraction
+            .edges
+            .retain(|e| !e.source_file.starts_with(project_name));
+        let mut new_nodes = new_extraction.nodes.clone();
+        crate::fingerprint::assign_stable_ids(&old_project_nodes, &mut new_nodes);
+        data.extraction.nodes.extend(new_nodes);
+        data.extraction.edges.extend(new_extraction.edges.clone());
+        let valid_node_uuids: std::collections::HashSet<&str> = data
+            .extraction
+            .nodes
+            .iter()
+            .filter_map(|n| n.uuid.as_deref())
+            .collect();
+        data.links.retain(|l| {
+            l.is_knowledge_link()
+                || valid_node_uuids.contains(l.node_uuid.as_str())
+                || l.node_uuid.is_empty()
+        });
+        Ok(Txn::Commit(()))
+    })
 }
 
 pub fn forget_project(db_path: &Path, project_path: &str) -> crate::error::Result<usize> {
     if !db_path.exists() {
         return Ok(0);
     }
-    let mut data = load(db_path)?;
-    let before = data.extraction.nodes.len();
-    data.extraction
-        .nodes
-        .retain(|n| !n.source_file.starts_with(project_path));
-    data.extraction
-        .edges
-        .retain(|e| !e.source_file.starts_with(project_path));
-    let valid_node_uuids: std::collections::HashSet<&str> = data
-        .extraction
-        .nodes
-        .iter()
-        .filter_map(|n| n.uuid.as_deref())
-        .collect();
-    data.links.retain(|l| {
-        l.is_knowledge_link()
-            || valid_node_uuids.contains(l.node_uuid.as_str())
-            || l.node_uuid.is_empty()
-    });
-    save(db_path, &data)?;
-    Ok(before - data.extraction.nodes.len())
+    write(db_path, Scope::All, |data| {
+        let before = data.extraction.nodes.len();
+        data.extraction
+            .nodes
+            .retain(|n| !n.source_file.starts_with(project_path));
+        data.extraction
+            .edges
+            .retain(|e| !e.source_file.starts_with(project_path));
+        let valid_node_uuids: std::collections::HashSet<&str> = data
+            .extraction
+            .nodes
+            .iter()
+            .filter_map(|n| n.uuid.as_deref())
+            .collect();
+        data.links.retain(|l| {
+            l.is_knowledge_link()
+                || valid_node_uuids.contains(l.node_uuid.as_str())
+                || l.node_uuid.is_empty()
+        });
+        Ok(Txn::Commit(before - data.extraction.nodes.len()))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,6 +1495,9 @@ fn open_db(path: &Path) -> crate::error::Result<Connection> {
     }
     let conn = Connection::open(path)
         .map_err(|e| crate::error::KodexError::Other(format!("SQLite open: {e}")))?;
+    // A writer waits for the lock instead of failing: `write` holds it across
+    // a full read-modify-write, which for a whole-graph save takes seconds.
+    conn.busy_timeout(std::time::Duration::from_secs(60))?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
         .map_err(|e| crate::error::KodexError::Other(format!("SQLite pragma: {e}")))?;
     create_tables(&conn)?;
@@ -2137,6 +2225,14 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Make the db hold exactly `data`.
+    fn seed(db: &Path, data: &KodexData) -> crate::error::Result<()> {
+        crate::storage::write(db, crate::storage::Scope::All, |d| {
+            *d = data.clone();
+            Ok(crate::storage::Txn::Commit(()))
+        })
+    }
+
     #[test]
     fn test_sqlite_round_trip() {
         let dir = TempDir::new().unwrap();
@@ -2210,7 +2306,7 @@ mod tests {
             }],
             review_queue: vec![],
         };
-        save(&db, &data).unwrap();
+        seed(&db, &data).unwrap();
         cache_remove(&db);
         let loaded = load(&db).unwrap();
         assert_eq!(loaded.extraction.nodes.len(), 2);
@@ -2325,7 +2421,7 @@ mod tests {
             }],
             review_queue: vec![],
         };
-        save(&db, &data).unwrap();
+        seed(&db, &data).unwrap();
 
         append_knowledge_with_uuid(
             &db,
@@ -2538,7 +2634,7 @@ mod tests {
             logical_key: None,
             body_hash: None,
         });
-        save(&db, &data).unwrap();
+        seed(&db, &data).unwrap();
 
         let map = load_node_uuids_for_ids(
             &db,
@@ -2655,7 +2751,7 @@ mod tests {
             logical_key: None,
             body_hash: None,
         });
-        save(&db, &data).unwrap();
+        seed(&db, &data).unwrap();
 
         let map = knowledge_for_node_ids(
             &db,
@@ -2759,5 +2855,96 @@ mod tests {
         };
         assert!(tables.contains("chunks"));
         assert!(tables.contains("chunk_embeddings"));
+    }
+
+    fn entry(uuid: &str) -> KnowledgeEntry {
+        KnowledgeEntry {
+            uuid: uuid.into(),
+            title: uuid.into(),
+            status: "active".into(),
+            ..Default::default()
+        }
+    }
+
+    fn uuids(db: &Path) -> Vec<String> {
+        let mut u: Vec<String> = load_knowledge_only(db)
+            .unwrap()
+            .knowledge
+            .into_iter()
+            .map(|k| k.uuid)
+            .collect();
+        u.sort();
+        u
+    }
+
+    #[test]
+    fn writer_that_starts_mid_transaction_waits_and_keeps_both_changes() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("kodex.db");
+        seed(&db, &KodexData::default()).unwrap();
+        let (read_done, wait_read) = std::sync::mpsc::channel();
+        let db_a = db.clone();
+        let a = std::thread::spawn(move || {
+            write(&db_a, Scope::Knowledge, |d| {
+                read_done.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                d.knowledge.push(entry("a"));
+                Ok(Txn::Commit(()))
+            })
+            .unwrap();
+        });
+        wait_read.recv().unwrap();
+        // A has read; B on its own connection must not commit over A's snapshot.
+        write(&db, Scope::Knowledge, |d| {
+            d.knowledge.push(entry("b"));
+            Ok(Txn::Commit(()))
+        })
+        .unwrap();
+        a.join().unwrap();
+        assert_eq!(uuids(&db), ["a", "b"]);
+    }
+
+    #[test]
+    fn load_rereads_after_a_commit_this_process_did_not_make() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("kodex.db");
+        seed(
+            &db,
+            &KodexData {
+                knowledge: vec![entry("a")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&db).unwrap().knowledge.len(), 1);
+        // What another process's write does: commit through the gate,
+        // leaving this process's cache as it was.
+        transact(&db, |conn, _| {
+            conn.execute("DELETE FROM knowledge", [])?;
+            Ok(Txn::Commit(()))
+        })
+        .unwrap();
+        assert!(load(&db).unwrap().knowledge.is_empty());
+    }
+
+    #[test]
+    fn rollback_and_error_leave_db_and_generation_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("kodex.db");
+        seed(&db, &KodexData::default()).unwrap();
+        let generation = || read_generation(&open_db(&db).unwrap()).unwrap();
+        let before = generation();
+        write(&db, Scope::Knowledge, |d| {
+            d.knowledge.push(entry("x"));
+            Ok(Txn::Rollback(()))
+        })
+        .unwrap();
+        let err = write(&db, Scope::All, |d| -> crate::error::Result<Txn<()>> {
+            d.knowledge.push(entry("y"));
+            Err(crate::error::KodexError::Other("refused".into()))
+        });
+        assert!(err.is_err());
+        assert!(uuids(&db).is_empty());
+        assert_eq!(generation(), before);
     }
 }

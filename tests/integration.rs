@@ -1,5 +1,14 @@
 use std::path::PathBuf;
 
+/// Make the db hold exactly `data`.
+fn seed(db: &std::path::Path, data: &kodex::types::KodexData) {
+    kodex::storage::write(db, kodex::storage::Scope::All, |d| {
+        *d = data.clone();
+        Ok(kodex::storage::Txn::Commit(()))
+    })
+    .unwrap();
+}
+
 /// Helper: run the full pipeline on a directory and return node/edge counts.
 #[cfg(feature = "lang-python")]
 fn run_pipeline(dir: &std::path::Path) -> (usize, usize) {
@@ -699,7 +708,7 @@ fn test_knowledge_graph_scenario() {
         links: vec![],
         review_queue: vec![],
     };
-    kodex::storage::save(&db, &data).unwrap();
+    seed(&db, &data);
 
     // 2. Agent learns knowledge and links to code nodes
     let k1 = kodex::learn::learn_with_uuid(
@@ -803,12 +812,13 @@ fn test_knowledge_graph_scenario() {
     assert_eq!(stale, 0, "No stale knowledge when all nodes exist");
 
     // 10. Simulate node deletion (re-save without auth node)
-    let mut data2 = kodex::storage::load(&db).unwrap();
-    data2
-        .extraction
-        .nodes
-        .retain(|n| n.uuid.as_deref() != Some("node-auth"));
-    kodex::storage::save(&db, &data2).unwrap();
+    kodex::storage::write(&db, kodex::storage::Scope::All, |d| {
+        d.extraction
+            .nodes
+            .retain(|n| n.uuid.as_deref() != Some("node-auth"));
+        Ok(kodex::storage::Txn::Commit(()))
+    })
+    .unwrap();
 
     // k2 and k3 linked to node-auth should now be stale
     let stale = kodex::learn::detect_stale_knowledge(&db).unwrap();
@@ -999,7 +1009,7 @@ fn test_sqlite_preserves_defaults() {
         }],
         review_queue: vec![],
     };
-    kodex::storage::save(&db, &data).unwrap();
+    seed(&db, &data);
     kodex::storage::cache_remove(&db);
 
     let loaded = kodex::storage::load(&db).unwrap();
@@ -1373,7 +1383,7 @@ fn test_reasoning_affects_ranking() {
         links: vec![],
         review_queue: vec![],
     };
-    kodex::storage::save(&db, &data).unwrap();
+    seed(&db, &data);
 
     // K1: directly linked to node-auth (high base relevance)
     let k1 = kodex::learn::learn_with_uuid(
@@ -1564,7 +1574,7 @@ fn test_recall_for_diff_boost() {
         links: vec![],
         review_queue: vec![],
     };
-    kodex::storage::save(&db, &data).unwrap();
+    seed(&db, &data);
 
     // K1: linked to auth node
     let k1 = kodex::learn::learn_with_uuid(
@@ -2518,4 +2528,74 @@ fn test_yaml_files_pass_through_detect_and_chunker() {
         Some("yaml"),
         "chunks must carry the yaml language tag"
     );
+}
+
+/// `kodex forget` in another process, against `home`'s global db.
+fn cli_forget(home: &std::path::Path, title: &str) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_kodex"))
+        .args(["forget", "--title", title])
+        .env("HOME", home)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn knowledge_entry(uuid: &str) -> kodex::types::KnowledgeEntry {
+    kodex::types::KnowledgeEntry {
+        uuid: uuid.into(),
+        title: uuid.into(),
+        status: "active".into(),
+        ..Default::default()
+    }
+}
+
+fn titles(db: &std::path::Path) -> Vec<String> {
+    let mut t: Vec<String> = kodex::storage::load(db)
+        .unwrap()
+        .knowledge
+        .into_iter()
+        .map(|k| k.title)
+        .collect();
+    t.sort();
+    t
+}
+
+#[test]
+fn test_cross_process_writer_keeps_concurrent_write() {
+    let home = tempfile::TempDir::new().unwrap();
+    let db = home.path().join(".kodex/kodex.db");
+    seed(
+        &db,
+        &kodex::types::KodexData {
+            knowledge: vec![knowledge_entry("gone"), knowledge_entry("kept")],
+            ..Default::default()
+        },
+    );
+    // The CLI writer starts while this write is between its read and its
+    // commit; it must wait, then forget on top of "added".
+    let child = kodex::storage::write(&db, kodex::storage::Scope::Knowledge, |d| {
+        let child = cli_forget(home.path(), "gone");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        d.knowledge.push(knowledge_entry("added"));
+        Ok(kodex::storage::Txn::Commit(child))
+    });
+    let status = child.unwrap().wait().unwrap();
+    assert!(status.success());
+    assert_eq!(titles(&db), ["added", "kept"]);
+}
+
+#[test]
+fn test_cache_not_served_after_another_process_commits() {
+    let home = tempfile::TempDir::new().unwrap();
+    let db = home.path().join(".kodex/kodex.db");
+    seed(
+        &db,
+        &kodex::types::KodexData {
+            knowledge: vec![knowledge_entry("gone"), knowledge_entry("kept")],
+            ..Default::default()
+        },
+    );
+    assert_eq!(titles(&db), ["gone", "kept"]);
+    assert!(cli_forget(home.path(), "gone").wait().unwrap().success());
+    assert_eq!(titles(&db), ["kept"]);
 }

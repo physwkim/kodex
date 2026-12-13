@@ -280,9 +280,17 @@ fn update_memory_index(memory_dir: &Path) -> crate::error::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{load_knowledge_only, save, MemorySyncReport};
+    use crate::storage::{load_knowledge_only, MemorySyncReport};
     use crate::types::{KnowledgeEntry, KodexData};
     use tempfile::TempDir;
+
+    /// Make the db hold exactly `data`.
+    fn seed(db: &Path, data: &KodexData) -> crate::error::Result<()> {
+        crate::storage::write(db, crate::storage::Scope::All, |d| {
+            *d = data.clone();
+            Ok(crate::storage::Txn::Commit(()))
+        })
+    }
 
     struct Fixture {
         _dir: TempDir,
@@ -295,7 +303,7 @@ mod tests {
         let claude = dir.path().join(".claude");
         std::fs::create_dir_all(claude.join("projects/-p/memory")).unwrap();
         let db = dir.path().join("kodex.db");
-        save(&db, &KodexData::default()).unwrap();
+        seed(&db, &KodexData::default()).unwrap();
         Fixture {
             _dir: dir,
             claude,
@@ -389,7 +397,7 @@ mod tests {
             uuid: "legacy-2".into(),
             ..legacy.clone()
         };
-        save(
+        seed(
             &f.db,
             &KodexData {
                 knowledge: vec![legacy, duplicate],
@@ -462,7 +470,7 @@ mod tests {
             status: "active".into(),
             ..Default::default()
         };
-        save(
+        seed(
             &f.db,
             &KodexData {
                 knowledge: vec![learned],

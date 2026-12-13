@@ -280,16 +280,12 @@ pub fn cluster_only(_path: &Path) {
         );
     }
 
-    // Load full data to preserve knowledge + links, only re-cluster
-    match kodex::storage::load(&db) {
-        Ok(data) => {
-            // Re-cluster only changes community assignments, not knowledge/links
-            match kodex::storage::save(&db, &data) {
-                Ok(()) => println!("  saved to {}", db.display()),
-                Err(e) => eprintln!("  save error: {e}"),
-            }
-        }
-        Err(e) => eprintln!("  load error: {e}"),
+    // Rewrite the graph tables from their current rows; knowledge is untouched.
+    match kodex::storage::write(&db, kodex::storage::Scope::All, |_| {
+        Ok(kodex::storage::Txn::Commit(()))
+    }) {
+        Ok(()) => println!("  saved to {}", db.display()),
+        Err(e) => eprintln!("  save error: {e}"),
     }
 }
 

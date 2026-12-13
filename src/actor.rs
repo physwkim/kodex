@@ -63,9 +63,7 @@ pub fn ensure_running() -> crate::error::Result<()> {
 }
 
 /// Send one request to the actor, starting it if needed, and return its
-/// result. A CLI command that writes the db goes through here: the actor
-/// keeps the knowledge in an in-process cache and rewrites whole tables
-/// from it, so a direct write from another process would be lost.
+/// result.
 pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
     ensure_running()?;
     let sock = socket_path();

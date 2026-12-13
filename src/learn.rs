@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::storage::{Scope, Txn};
+use crate::types::KodexData;
+
 // ---------------------------------------------------------------------------
 // Knowledge types that Claude can accumulate
 // ---------------------------------------------------------------------------
@@ -549,120 +552,119 @@ pub fn detect_stale_knowledge(db_path: &Path) -> crate::error::Result<usize> {
 
 /// Detailed staleness detection with graduated scoring.
 pub fn detect_stale_detailed(db_path: &Path) -> crate::error::Result<Vec<StaleInfo>> {
-    let mut data = crate::storage::load(db_path)?;
+    crate::storage::write(db_path, Scope::KnowledgeOverGraph, |data| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    // Build node lookup: uuid → (exists, body_hash)
-    let node_info: HashMap<String, Option<String>> = data
-        .extraction
-        .nodes
-        .iter()
-        .filter_map(|n| n.uuid.as_ref().map(|u| (u.clone(), n.body_hash.clone())))
-        .collect();
-
-    let valid_node_uuids: std::collections::HashSet<&str> =
-        node_info.keys().map(|s| s.as_str()).collect();
-
-    let mut stale_entries = Vec::new();
-    let mut changed = false;
-
-    for entry in &mut data.knowledge {
-        if entry.status == "obsolete" {
-            continue;
-        }
-
-        // Find node-only links
-        let linked: Vec<&str> = data
-            .links
+        // Build node lookup: uuid → (exists, body_hash)
+        let node_info: HashMap<String, Option<String>> = data
+            .extraction
+            .nodes
             .iter()
-            .filter(|l| l.knowledge_uuid == entry.uuid && !l.is_knowledge_link())
-            .map(|l| l.node_uuid.as_str())
+            .filter_map(|n| n.uuid.as_ref().map(|u| (u.clone(), n.body_hash.clone())))
             .collect();
 
-        if linked.is_empty() {
-            // Age-based decay: if no validation for 90+ days
-            if entry.last_validated_at > 0 && now > entry.last_validated_at {
-                let age_days = (now - entry.last_validated_at) / 86400;
-                if age_days > 90 && entry.status != "needs_review" {
+        let valid_node_uuids: std::collections::HashSet<&str> =
+            node_info.keys().map(|s| s.as_str()).collect();
+
+        let mut stale_entries = Vec::new();
+        let mut changed = false;
+
+        for entry in &mut data.knowledge {
+            if entry.status == "obsolete" {
+                continue;
+            }
+
+            // Find node-only links
+            let linked: Vec<&str> = data
+                .links
+                .iter()
+                .filter(|l| l.knowledge_uuid == entry.uuid && !l.is_knowledge_link())
+                .map(|l| l.node_uuid.as_str())
+                .collect();
+
+            if linked.is_empty() {
+                // Age-based decay: if no validation for 90+ days
+                if entry.last_validated_at > 0 && now > entry.last_validated_at {
+                    let age_days = (now - entry.last_validated_at) / 86400;
+                    if age_days > 90 && entry.status != "needs_review" {
+                        entry.status = "needs_review".to_string();
+                        stale_entries.push(StaleInfo {
+                            uuid: entry.uuid.clone(),
+                            title: entry.title.clone(),
+                            reason: format!("Not validated for {age_days} days"),
+                            staleness: 0.3,
+                            action: "validate or refresh".into(),
+                        });
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+
+            let alive = linked
+                .iter()
+                .filter(|u| valid_node_uuids.contains(*u))
+                .count();
+            let total = linked.len();
+            let gone = total - alive;
+
+            if gone == total {
+                // All nodes gone
+                if entry.status != "needs_review" {
                     entry.status = "needs_review".to_string();
+                    entry.confidence *= 0.9;
                     stale_entries.push(StaleInfo {
                         uuid: entry.uuid.clone(),
                         title: entry.title.clone(),
-                        reason: format!("Not validated for {age_days} days"),
-                        staleness: 0.3,
-                        action: "validate or refresh".into(),
+                        reason: format!("All {total} linked nodes deleted"),
+                        staleness: 1.0,
+                        action: "review: nodes may have been refactored or removed".into(),
                     });
                     changed = true;
                 }
-            }
-            continue;
-        }
-
-        let alive = linked
-            .iter()
-            .filter(|u| valid_node_uuids.contains(*u))
-            .count();
-        let total = linked.len();
-        let gone = total - alive;
-
-        if gone == total {
-            // All nodes gone
-            if entry.status != "needs_review" {
-                entry.status = "needs_review".to_string();
-                entry.confidence *= 0.9;
-                stale_entries.push(StaleInfo {
-                    uuid: entry.uuid.clone(),
-                    title: entry.title.clone(),
-                    reason: format!("All {total} linked nodes deleted"),
-                    staleness: 1.0,
-                    action: "review: nodes may have been refactored or removed".into(),
-                });
-                changed = true;
-            }
-        } else if gone > 0 {
-            // Partial staleness
-            let ratio = gone as f64 / total as f64;
-            if ratio > 0.5 && entry.status == "active" {
-                entry.status = "needs_review".to_string();
-                entry.confidence *= 0.95;
-                stale_entries.push(StaleInfo {
-                    uuid: entry.uuid.clone(),
-                    title: entry.title.clone(),
-                    reason: format!("{gone}/{total} linked nodes deleted"),
-                    staleness: ratio * 0.7,
-                    action: "review: partial node loss".into(),
-                });
-                changed = true;
-            }
-        } else {
-            // All nodes alive — check body_hash drift using link snapshots
-            if entry.status == "active" {
-                let entry_links: Vec<&crate::types::KnowledgeLink> = data
-                    .links
-                    .iter()
-                    .filter(|l| l.knowledge_uuid == entry.uuid && !l.is_knowledge_link())
-                    .collect();
-                let mut drifted_count = 0;
-                let mut checked_count = 0;
-                for link in &entry_links {
-                    if link.linked_body_hash.is_empty() {
-                        continue; // no snapshot — can't detect drift
-                    }
-                    checked_count += 1;
-                    if let Some(Some(cur)) = node_info.get(&link.node_uuid) {
-                        if cur != &link.linked_body_hash {
-                            drifted_count += 1;
+            } else if gone > 0 {
+                // Partial staleness
+                let ratio = gone as f64 / total as f64;
+                if ratio > 0.5 && entry.status == "active" {
+                    entry.status = "needs_review".to_string();
+                    entry.confidence *= 0.95;
+                    stale_entries.push(StaleInfo {
+                        uuid: entry.uuid.clone(),
+                        title: entry.title.clone(),
+                        reason: format!("{gone}/{total} linked nodes deleted"),
+                        staleness: ratio * 0.7,
+                        action: "review: partial node loss".into(),
+                    });
+                    changed = true;
+                }
+            } else {
+                // All nodes alive — check body_hash drift using link snapshots
+                if entry.status == "active" {
+                    let entry_links: Vec<&crate::types::KnowledgeLink> = data
+                        .links
+                        .iter()
+                        .filter(|l| l.knowledge_uuid == entry.uuid && !l.is_knowledge_link())
+                        .collect();
+                    let mut drifted_count = 0;
+                    let mut checked_count = 0;
+                    for link in &entry_links {
+                        if link.linked_body_hash.is_empty() {
+                            continue; // no snapshot — can't detect drift
+                        }
+                        checked_count += 1;
+                        if let Some(Some(cur)) = node_info.get(&link.node_uuid) {
+                            if cur != &link.linked_body_hash {
+                                drifted_count += 1;
+                            }
                         }
                     }
-                }
-                if drifted_count > 0 {
-                    let staleness =
-                        0.2 + 0.3 * (drifted_count as f64 / checked_count.max(1) as f64);
-                    stale_entries.push(StaleInfo {
+                    if drifted_count > 0 {
+                        let staleness =
+                            0.2 + 0.3 * (drifted_count as f64 / checked_count.max(1) as f64);
+                        stale_entries.push(StaleInfo {
                         uuid: entry.uuid.clone(),
                         title: entry.title.clone(),
                         reason: format!(
@@ -671,61 +673,63 @@ pub fn detect_stale_detailed(db_path: &Path) -> crate::error::Result<Vec<StaleIn
                         staleness,
                         action: "validate: linked code has changed, knowledge may be outdated".into(),
                     });
-                    // Auto-promote when drift is severe (>2/3 of linked bodies
-                    // changed). Below this threshold the change is likely
-                    // cosmetic (rename, comment edit) and stays advisory so
-                    // the agent isn't flooded with false positives. Mirrors
-                    // the auto-promotion already applied to other stale
-                    // signals (all-nodes-gone, partial >50%, never-retrieved).
-                    if staleness > 0.4 {
+                        // Auto-promote when drift is severe (>2/3 of linked bodies
+                        // changed). Below this threshold the change is likely
+                        // cosmetic (rename, comment edit) and stays advisory so
+                        // the agent isn't flooded with false positives. Mirrors
+                        // the auto-promotion already applied to other stale
+                        // signals (all-nodes-gone, partial >50%, never-retrieved).
+                        if staleness > 0.4 {
+                            entry.status = "needs_review".to_string();
+                            entry.confidence *= 0.95;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            // Retrieval staleness: 90+ days unfetched, status still active
+            if entry.status == "active" {
+                let last_seen = if entry.last_fetched > 0 {
+                    entry.last_fetched
+                } else {
+                    entry.created_at
+                };
+                if last_seen > 0 && now > last_seen {
+                    let idle_days = (now - last_seen) / 86400;
+                    if idle_days >= 90 {
                         entry.status = "needs_review".to_string();
-                        entry.confidence *= 0.95;
+                        let reason = if entry.fetch_count == 0 {
+                            format!("Never retrieved in {idle_days} days since creation")
+                        } else {
+                            format!(
+                                "Not retrieved in {idle_days} days (last fetch_count={})",
+                                entry.fetch_count
+                            )
+                        };
+                        stale_entries.push(StaleInfo {
+                            uuid: entry.uuid.clone(),
+                            title: entry.title.clone(),
+                            reason,
+                            staleness: 0.4,
+                            action: "review: rarely surfaced — still relevant?".into(),
+                        });
                         changed = true;
                     }
                 }
             }
         }
 
-        // Retrieval staleness: 90+ days unfetched, status still active
-        if entry.status == "active" {
-            let last_seen = if entry.last_fetched > 0 {
-                entry.last_fetched
-            } else {
-                entry.created_at
-            };
-            if last_seen > 0 && now > last_seen {
-                let idle_days = (now - last_seen) / 86400;
-                if idle_days >= 90 {
-                    entry.status = "needs_review".to_string();
-                    let reason = if entry.fetch_count == 0 {
-                        format!("Never retrieved in {idle_days} days since creation")
-                    } else {
-                        format!(
-                            "Not retrieved in {idle_days} days (last fetch_count={})",
-                            entry.fetch_count
-                        )
-                    };
-                    stale_entries.push(StaleInfo {
-                        uuid: entry.uuid.clone(),
-                        title: entry.title.clone(),
-                        reason,
-                        staleness: 0.4,
-                        action: "review: rarely surfaced — still relevant?".into(),
-                    });
-                    changed = true;
-                }
-            }
+        if changed {
+            // Clean fully dead node links (keep partial + knowledge links)
+            data.links.retain(|l| {
+                l.is_knowledge_link() || valid_node_uuids.contains(l.node_uuid.as_str())
+            });
+            Ok(Txn::Commit(stale_entries))
+        } else {
+            Ok(Txn::Rollback(stale_entries))
         }
-    }
-
-    if changed {
-        // Clean fully dead node links (keep partial + knowledge links)
-        data.links
-            .retain(|l| l.is_knowledge_link() || valid_node_uuids.contains(l.node_uuid.as_str()));
-        crate::storage::save_knowledge_only(db_path, &data)?;
-    }
-
-    Ok(stale_entries)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,8 +1343,16 @@ pub fn update_knowledge(
     knowledge_uuid: &str,
     updates: &KnowledgeUpdates,
 ) -> crate::error::Result<()> {
-    let mut data = crate::storage::load_knowledge_only(db_path)?;
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        apply_knowledge_updates(data, knowledge_uuid, updates).map(Txn::Commit)
+    })
+}
 
+fn apply_knowledge_updates(
+    data: &mut KodexData,
+    knowledge_uuid: &str,
+    updates: &KnowledgeUpdates,
+) -> crate::error::Result<()> {
     // Locate target index (release the borrow before we touch other entries).
     let target_idx = data
         .knowledge
@@ -1410,8 +1422,7 @@ pub fn update_knowledge(
             }
         }
     }
-
-    crate::storage::save_knowledge_only(db_path, &data)
+    Ok(())
 }
 
 /// Partial update fields for update_knowledge.
@@ -1430,50 +1441,50 @@ pub fn validate_knowledge(
     knowledge_uuid: &str,
     note: Option<&str>,
 ) -> crate::error::Result<()> {
-    let mut data = crate::storage::load_knowledge_only(db_path)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
 
-    let entry = data
-        .knowledge
-        .iter_mut()
-        .find(|k| k.uuid == knowledge_uuid)
-        .ok_or_else(|| {
-            crate::error::KodexError::Other(format!("UUID not found: {knowledge_uuid}"))
-        })?;
+        let entry = data
+            .knowledge
+            .iter_mut()
+            .find(|k| k.uuid == knowledge_uuid)
+            .ok_or_else(|| {
+                crate::error::KodexError::Other(format!("UUID not found: {knowledge_uuid}"))
+            })?;
 
-    entry.status = "active".to_string();
-    entry.last_validated_at = now;
-    entry.updated_at = now;
-    if let Some(n) = note {
-        if !n.is_empty() {
-            entry.evidence = format!("{}\n[validated] {n}", entry.evidence);
+        entry.status = "active".to_string();
+        entry.last_validated_at = now;
+        entry.updated_at = now;
+        if let Some(n) = note {
+            if !n.is_empty() {
+                entry.evidence = format!("{}\n[validated] {n}", entry.evidence);
+            }
         }
-    }
 
-    // Refresh link snapshots — update body_hash/logical_key to current values
-    for link in &mut data.links {
-        if link.knowledge_uuid == knowledge_uuid && !link.is_knowledge_link() {
-            link.linked_body_hash = data
-                .extraction
-                .nodes
-                .iter()
-                .find(|n| n.uuid.as_deref() == Some(link.node_uuid.as_str()))
-                .and_then(|n| n.body_hash.clone())
-                .unwrap_or_default();
-            link.linked_logical_key = data
-                .extraction
-                .nodes
-                .iter()
-                .find(|n| n.uuid.as_deref() == Some(link.node_uuid.as_str()))
-                .and_then(|n| n.logical_key.clone())
-                .unwrap_or_default();
+        // Refresh link snapshots — update body_hash/logical_key to current values
+        for link in &mut data.links {
+            if link.knowledge_uuid == knowledge_uuid && !link.is_knowledge_link() {
+                link.linked_body_hash = data
+                    .extraction
+                    .nodes
+                    .iter()
+                    .find(|n| n.uuid.as_deref() == Some(link.node_uuid.as_str()))
+                    .and_then(|n| n.body_hash.clone())
+                    .unwrap_or_default();
+                link.linked_logical_key = data
+                    .extraction
+                    .nodes
+                    .iter()
+                    .find(|n| n.uuid.as_deref() == Some(link.node_uuid.as_str()))
+                    .and_then(|n| n.logical_key.clone())
+                    .unwrap_or_default();
+            }
         }
-    }
-
-    crate::storage::save_knowledge_only(db_path, &data)
+        Ok(Txn::Commit(()))
+    })
 }
 
 /// Mark knowledge as obsolete with a reason.
@@ -1482,27 +1493,27 @@ pub fn mark_obsolete(
     knowledge_uuid: &str,
     reason: &str,
 ) -> crate::error::Result<()> {
-    update_knowledge(
-        db_path,
-        knowledge_uuid,
-        &KnowledgeUpdates {
-            status: Some("obsolete".into()),
-            ..Default::default()
-        },
-    )?;
-    // Append reason to evidence
-    if !reason.is_empty() {
-        let mut data = crate::storage::load_knowledge_only(db_path)?;
-        if let Some(entry) = data.knowledge.iter_mut().find(|k| k.uuid == knowledge_uuid) {
-            entry.evidence = format!("{}\n[obsolete] {reason}", entry.evidence);
-            entry.updated_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        apply_knowledge_updates(
+            data,
+            knowledge_uuid,
+            &KnowledgeUpdates {
+                status: Some("obsolete".into()),
+                ..Default::default()
+            },
+        )?;
+        // Append reason to evidence
+        if !reason.is_empty() {
+            if let Some(entry) = data.knowledge.iter_mut().find(|k| k.uuid == knowledge_uuid) {
+                entry.evidence = format!("{}\n[obsolete] {reason}", entry.evidence);
+                entry.updated_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+            }
         }
-        crate::storage::save_knowledge_only(db_path, &data)?;
-    }
-    Ok(())
+        Ok(Txn::Commit(()))
+    })
 }
 
 /// Link knowledge to specific nodes (additive — doesn't remove existing links).
@@ -1512,58 +1523,59 @@ pub fn link_knowledge_to_nodes(
     node_uuids: &[String],
     relation: &str,
 ) -> crate::error::Result<()> {
-    let mut data = crate::storage::load_knowledge_only(db_path)?;
-
-    // Verify knowledge exists
-    if !data.knowledge.iter().any(|k| k.uuid == knowledge_uuid) {
-        return Err(crate::error::KodexError::Other(format!(
-            "Knowledge UUID not found: {knowledge_uuid}"
-        )));
-    }
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    for node_uuid in node_uuids {
-        // Don't add duplicate links
-        let exists = data.links.iter().any(|l| {
-            l.knowledge_uuid == knowledge_uuid
-                && l.node_uuid == *node_uuid
-                && l.relation == relation
-        });
-        if !exists {
-            let linked_bh = data.node_body_hash(node_uuid);
-            let linked_lk = data.node_logical_key(node_uuid);
-            data.links.push(crate::types::KnowledgeLink {
-                knowledge_uuid: knowledge_uuid.to_string(),
-                node_uuid: node_uuid.clone(),
-                relation: relation.to_string(),
-                target_type: String::new(),
-                confidence: 1.0,
-                created_at: now,
-                linked_body_hash: linked_bh,
-                linked_logical_key: linked_lk,
-                source: "agent".to_string(),
-                ..Default::default()
-            });
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        // Verify knowledge exists
+        if !data.knowledge.iter().any(|k| k.uuid == knowledge_uuid) {
+            return Err(crate::error::KodexError::Other(format!(
+                "Knowledge UUID not found: {knowledge_uuid}"
+            )));
         }
-    }
 
-    crate::storage::save_knowledge_only(db_path, &data)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        for node_uuid in node_uuids {
+            // Don't add duplicate links
+            let exists = data.links.iter().any(|l| {
+                l.knowledge_uuid == knowledge_uuid
+                    && l.node_uuid == *node_uuid
+                    && l.relation == relation
+            });
+            if !exists {
+                let linked_bh = data.node_body_hash(node_uuid);
+                let linked_lk = data.node_logical_key(node_uuid);
+                data.links.push(crate::types::KnowledgeLink {
+                    knowledge_uuid: knowledge_uuid.to_string(),
+                    node_uuid: node_uuid.clone(),
+                    relation: relation.to_string(),
+                    target_type: String::new(),
+                    confidence: 1.0,
+                    created_at: now,
+                    linked_body_hash: linked_bh,
+                    linked_logical_key: linked_lk,
+                    source: "agent".to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(Txn::Commit(()))
+    })
 }
 
 /// Clear all links for a given knowledge entry.
 pub fn clear_knowledge_links(db_path: &Path, knowledge_uuid: &str) -> crate::error::Result<usize> {
-    let mut data = crate::storage::load(db_path)?;
-    let before = data.links.len();
-    data.links.retain(|l| l.knowledge_uuid != knowledge_uuid);
-    let removed = before - data.links.len();
-    if removed > 0 {
-        crate::storage::save_knowledge_only(db_path, &data)?;
-    }
-    Ok(removed)
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        let before = data.links.len();
+        data.links.retain(|l| l.knowledge_uuid != knowledge_uuid);
+        let removed = before - data.links.len();
+        Ok(if removed > 0 {
+            Txn::Commit(removed)
+        } else {
+            Txn::Rollback(removed)
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1773,127 +1785,132 @@ pub fn merge_knowledge(
     uuid_keep: &str,
     uuid_absorb: &str,
 ) -> crate::error::Result<()> {
-    let mut data = crate::storage::load_knowledge_only(db_path)?;
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        let keep_idx = data
+            .knowledge
+            .iter()
+            .position(|k| k.uuid == uuid_keep)
+            .ok_or_else(|| {
+                crate::error::KodexError::Other(format!("UUID not found: {uuid_keep}"))
+            })?;
+        let absorb_idx = data
+            .knowledge
+            .iter()
+            .position(|k| k.uuid == uuid_absorb)
+            .ok_or_else(|| {
+                crate::error::KodexError::Other(format!("UUID not found: {uuid_absorb}"))
+            })?;
 
-    let keep_idx = data
-        .knowledge
-        .iter()
-        .position(|k| k.uuid == uuid_keep)
-        .ok_or_else(|| crate::error::KodexError::Other(format!("UUID not found: {uuid_keep}")))?;
-    let absorb_idx = data
-        .knowledge
-        .iter()
-        .position(|k| k.uuid == uuid_absorb)
-        .ok_or_else(|| crate::error::KodexError::Other(format!("UUID not found: {uuid_absorb}")))?;
+        // Absorb metadata from absorbed into keeper
+        let absorb = data.knowledge[absorb_idx].clone();
 
-    // Absorb metadata from absorbed into keeper
-    let absorb = data.knowledge[absorb_idx].clone();
-
-    let keep = &mut data.knowledge[keep_idx];
-    keep.observations += absorb.observations;
-    keep.confidence = 1.0 - (1.0 - keep.confidence) * 0.8_f64.powi(absorb.observations as i32);
-    for tag in &absorb.tags {
-        if !keep.tags.contains(tag) {
-            keep.tags.push(tag.clone());
-        }
-    }
-    // Description: append if different
-    if !absorb.description.is_empty() && keep.description != absorb.description {
-        keep.description = format!("{}\n---\n{}", keep.description, absorb.description);
-    }
-    // Evidence: merge both
-    if !absorb.evidence.is_empty() {
-        if keep.evidence.is_empty() {
-            keep.evidence = absorb.evidence.clone();
-        } else {
-            keep.evidence = format!("{}\n{}", keep.evidence, absorb.evidence);
-        }
-    }
-    // applies_when: keep the more specific one (non-empty wins, both → merge)
-    if keep.applies_when.is_empty() && !absorb.applies_when.is_empty() {
-        keep.applies_when = absorb.applies_when.clone();
-    } else if !absorb.applies_when.is_empty() && keep.applies_when != absorb.applies_when {
-        keep.applies_when = format!("{}, {}", keep.applies_when, absorb.applies_when);
-    }
-    // scope: keep the narrower scope (file > module > project > repo)
-    let scope_rank = |s: &str| match s {
-        "node" => 5,
-        "file" => 4,
-        "module" => 3,
-        "project" => 2,
-        "repo" => 1,
-        _ => 0,
-    };
-    if scope_rank(&absorb.scope) > scope_rank(&keep.scope) {
-        keep.scope = absorb.scope.clone();
-    }
-    keep.updated_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    // Transfer ALL outgoing links from absorbed to keeper (node + knowledge)
-    let keep_uuid = uuid_keep.to_string();
-    let absorb_uuid = uuid_absorb.to_string();
-    for link in &mut data.links {
-        if link.knowledge_uuid == absorb_uuid {
-            // Skip self-referential links to keep (will add supersedes separately)
-            if link.node_uuid == keep_uuid {
-                continue;
+        let keep = &mut data.knowledge[keep_idx];
+        keep.observations += absorb.observations;
+        keep.confidence = 1.0 - (1.0 - keep.confidence) * 0.8_f64.powi(absorb.observations as i32);
+        for tag in &absorb.tags {
+            if !keep.tags.contains(tag) {
+                keep.tags.push(tag.clone());
             }
-            link.knowledge_uuid = keep_uuid.clone();
         }
-        // Also rewrite incoming knowledge links that point TO absorbed
-        if link.is_knowledge_link() && link.node_uuid == absorb_uuid {
-            // If keeper is the source, this becomes self-referential → will be cleaned below
-            link.node_uuid = keep_uuid.clone();
+        // Description: append if different
+        if !absorb.description.is_empty() && keep.description != absorb.description {
+            keep.description = format!("{}\n---\n{}", keep.description, absorb.description);
         }
-    }
-    // Remove self-referential knowledge links and deduplicate
-    data.links.retain(|l| {
-        // Remove knowledge links that now point to themselves
-        if l.is_knowledge_link() && l.knowledge_uuid == l.node_uuid {
-            return false;
+        // Evidence: merge both
+        if !absorb.evidence.is_empty() {
+            if keep.evidence.is_empty() {
+                keep.evidence = absorb.evidence.clone();
+            } else {
+                keep.evidence = format!("{}\n{}", keep.evidence, absorb.evidence);
+            }
         }
-        true
-    });
-    let mut seen = std::collections::HashSet::new();
-    data.links.retain(|l| {
-        let key = (
-            l.knowledge_uuid.clone(),
-            l.node_uuid.clone(),
-            l.relation.clone(),
-        );
-        seen.insert(key)
-    });
-
-    // Mark absorbed as obsolete
-    data.knowledge[absorb_idx].status = "obsolete".to_string();
-    data.knowledge[absorb_idx].superseded_by = uuid_keep.to_string();
-
-    // Add supersedes link
-    let already_linked = data.links.iter().any(|l| {
-        l.knowledge_uuid == uuid_keep && l.node_uuid == uuid_absorb && l.relation == "supersedes"
-    });
-    if !already_linked {
-        let now = std::time::SystemTime::now()
+        // applies_when: keep the more specific one (non-empty wins, both → merge)
+        if keep.applies_when.is_empty() && !absorb.applies_when.is_empty() {
+            keep.applies_when = absorb.applies_when.clone();
+        } else if !absorb.applies_when.is_empty() && keep.applies_when != absorb.applies_when {
+            keep.applies_when = format!("{}, {}", keep.applies_when, absorb.applies_when);
+        }
+        // scope: keep the narrower scope (file > module > project > repo)
+        let scope_rank = |s: &str| match s {
+            "node" => 5,
+            "file" => 4,
+            "module" => 3,
+            "project" => 2,
+            "repo" => 1,
+            _ => 0,
+        };
+        if scope_rank(&absorb.scope) > scope_rank(&keep.scope) {
+            keep.scope = absorb.scope.clone();
+        }
+        keep.updated_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        data.links.push(crate::types::KnowledgeLink {
-            knowledge_uuid: uuid_keep.to_string(),
-            node_uuid: uuid_absorb.to_string(),
-            relation: "supersedes".to_string(),
-            target_type: "knowledge".to_string(),
-            confidence: 1.0,
-            created_at: now,
-            source: "agent".to_string(),
-            reason: "duplicate merge".to_string(),
-            ..Default::default()
-        });
-    }
 
-    crate::storage::save_knowledge_only(db_path, &data)
+        // Transfer ALL outgoing links from absorbed to keeper (node + knowledge)
+        let keep_uuid = uuid_keep.to_string();
+        let absorb_uuid = uuid_absorb.to_string();
+        for link in &mut data.links {
+            if link.knowledge_uuid == absorb_uuid {
+                // Skip self-referential links to keep (will add supersedes separately)
+                if link.node_uuid == keep_uuid {
+                    continue;
+                }
+                link.knowledge_uuid = keep_uuid.clone();
+            }
+            // Also rewrite incoming knowledge links that point TO absorbed
+            if link.is_knowledge_link() && link.node_uuid == absorb_uuid {
+                // If keeper is the source, this becomes self-referential → will be cleaned below
+                link.node_uuid = keep_uuid.clone();
+            }
+        }
+        // Remove self-referential knowledge links and deduplicate
+        data.links.retain(|l| {
+            // Remove knowledge links that now point to themselves
+            if l.is_knowledge_link() && l.knowledge_uuid == l.node_uuid {
+                return false;
+            }
+            true
+        });
+        let mut seen = std::collections::HashSet::new();
+        data.links.retain(|l| {
+            let key = (
+                l.knowledge_uuid.clone(),
+                l.node_uuid.clone(),
+                l.relation.clone(),
+            );
+            seen.insert(key)
+        });
+
+        // Mark absorbed as obsolete
+        data.knowledge[absorb_idx].status = "obsolete".to_string();
+        data.knowledge[absorb_idx].superseded_by = uuid_keep.to_string();
+
+        // Add supersedes link
+        let already_linked = data.links.iter().any(|l| {
+            l.knowledge_uuid == uuid_keep
+                && l.node_uuid == uuid_absorb
+                && l.relation == "supersedes"
+        });
+        if !already_linked {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            data.links.push(crate::types::KnowledgeLink {
+                knowledge_uuid: uuid_keep.to_string(),
+                node_uuid: uuid_absorb.to_string(),
+                relation: "supersedes".to_string(),
+                target_type: "knowledge".to_string(),
+                confidence: 1.0,
+                created_at: now,
+                source: "agent".to_string(),
+                reason: "duplicate merge".to_string(),
+                ..Default::default()
+            });
+        }
+        Ok(Txn::Commit(()))
+    })
 }
 
 /// Remove a specific link by knowledge_uuid + target_uuid + relation.
@@ -1903,18 +1920,20 @@ pub fn remove_link(
     target_uuid: &str,
     relation: Option<&str>,
 ) -> crate::error::Result<bool> {
-    let mut data = crate::storage::load_knowledge_only(db_path)?;
-    let before = data.links.len();
-    data.links.retain(|l| {
-        !(l.knowledge_uuid == knowledge_uuid
-            && l.node_uuid == target_uuid
-            && relation.is_none_or(|r| l.relation == r))
-    });
-    let removed = before != data.links.len();
-    if removed {
-        crate::storage::save_knowledge_only(db_path, &data)?;
-    }
-    Ok(removed)
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        let before = data.links.len();
+        data.links.retain(|l| {
+            !(l.knowledge_uuid == knowledge_uuid
+                && l.node_uuid == target_uuid
+                && relation.is_none_or(|r| l.relation == r))
+        });
+        let removed = before != data.links.len();
+        Ok(if removed {
+            Txn::Commit(true)
+        } else {
+            Txn::Rollback(false)
+        })
+    })
 }
 
 /// Link two knowledge entries together (knowledge ↔ knowledge).
@@ -1925,67 +1944,38 @@ pub fn link_knowledge_to_knowledge(
     relation: &str,
     bidirectional: bool,
 ) -> crate::error::Result<()> {
-    let mut data = crate::storage::load_knowledge_only(db_path)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
 
-    // Verify both exist
-    let source_exists = data.knowledge.iter().any(|k| k.uuid == source_uuid);
-    let target_exists = data.knowledge.iter().any(|k| k.uuid == target_uuid);
-    if !source_exists {
-        return Err(crate::error::KodexError::Other(format!(
-            "Source knowledge not found: {source_uuid}"
-        )));
-    }
-    if !target_exists {
-        return Err(crate::error::KodexError::Other(format!(
-            "Target knowledge not found: {target_uuid}"
-        )));
-    }
+        // Verify both exist
+        let source_exists = data.knowledge.iter().any(|k| k.uuid == source_uuid);
+        let target_exists = data.knowledge.iter().any(|k| k.uuid == target_uuid);
+        if !source_exists {
+            return Err(crate::error::KodexError::Other(format!(
+                "Source knowledge not found: {source_uuid}"
+            )));
+        }
+        if !target_exists {
+            return Err(crate::error::KodexError::Other(format!(
+                "Target knowledge not found: {target_uuid}"
+            )));
+        }
 
-    // Add forward link
-    let exists = data.links.iter().any(|l| {
-        l.knowledge_uuid == source_uuid
-            && l.node_uuid == target_uuid
-            && l.relation == relation
-            && l.is_knowledge_link()
-    });
-    if !exists {
-        data.links.push(crate::types::KnowledgeLink {
-            knowledge_uuid: source_uuid.to_string(),
-            node_uuid: target_uuid.to_string(),
-            relation: relation.to_string(),
-            target_type: "knowledge".to_string(),
-            confidence: 1.0,
-            created_at: now,
-            source: "agent".to_string(),
-            ..Default::default()
-        });
-    }
-
-    // Add reverse link if bidirectional
-    if bidirectional {
-        let reverse_rel = match relation {
-            "supersedes" => "superseded_by",
-            "superseded_by" => "supersedes",
-            "depends_on" => "depended_by",
-            "supports" => "supported_by",
-            "contradicts" => "contradicts",
-            other => other,
-        };
-        let rev_exists = data.links.iter().any(|l| {
-            l.knowledge_uuid == target_uuid
-                && l.node_uuid == source_uuid
-                && l.relation == reverse_rel
+        // Add forward link
+        let exists = data.links.iter().any(|l| {
+            l.knowledge_uuid == source_uuid
+                && l.node_uuid == target_uuid
+                && l.relation == relation
                 && l.is_knowledge_link()
         });
-        if !rev_exists {
+        if !exists {
             data.links.push(crate::types::KnowledgeLink {
-                knowledge_uuid: target_uuid.to_string(),
-                node_uuid: source_uuid.to_string(),
-                relation: reverse_rel.to_string(),
+                knowledge_uuid: source_uuid.to_string(),
+                node_uuid: target_uuid.to_string(),
+                relation: relation.to_string(),
                 target_type: "knowledge".to_string(),
                 confidence: 1.0,
                 created_at: now,
@@ -1993,9 +1983,38 @@ pub fn link_knowledge_to_knowledge(
                 ..Default::default()
             });
         }
-    }
 
-    crate::storage::save_knowledge_only(db_path, &data)
+        // Add reverse link if bidirectional
+        if bidirectional {
+            let reverse_rel = match relation {
+                "supersedes" => "superseded_by",
+                "superseded_by" => "supersedes",
+                "depends_on" => "depended_by",
+                "supports" => "supported_by",
+                "contradicts" => "contradicts",
+                other => other,
+            };
+            let rev_exists = data.links.iter().any(|l| {
+                l.knowledge_uuid == target_uuid
+                    && l.node_uuid == source_uuid
+                    && l.relation == reverse_rel
+                    && l.is_knowledge_link()
+            });
+            if !rev_exists {
+                data.links.push(crate::types::KnowledgeLink {
+                    knowledge_uuid: target_uuid.to_string(),
+                    node_uuid: source_uuid.to_string(),
+                    relation: reverse_rel.to_string(),
+                    target_type: "knowledge".to_string(),
+                    confidence: 1.0,
+                    created_at: now,
+                    source: "agent".to_string(),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(Txn::Commit(()))
+    })
 }
 
 /// Get all knowledge entries connected to a given knowledge UUID.
@@ -2636,39 +2655,40 @@ pub fn enqueue_review(
     reason: &str,
     priority: u8,
 ) -> crate::error::Result<bool> {
-    let mut data = crate::storage::load(db_path)?;
-    // Don't duplicate
-    if data
-        .review_queue
-        .iter()
-        .any(|q| q.knowledge_uuid == knowledge_uuid && !q.completed)
-    {
-        return Ok(false);
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    data.review_queue.push(crate::types::ReviewQueueItem {
-        knowledge_uuid: knowledge_uuid.to_string(),
-        reason: reason.to_string(),
-        created_at: now,
-        priority,
-        completed: false,
-    });
-    crate::storage::save_knowledge_only(db_path, &data)?;
-    Ok(true)
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        // Don't duplicate
+        if data
+            .review_queue
+            .iter()
+            .any(|q| q.knowledge_uuid == knowledge_uuid && !q.completed)
+        {
+            return Ok(Txn::Rollback(false));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        data.review_queue.push(crate::types::ReviewQueueItem {
+            knowledge_uuid: knowledge_uuid.to_string(),
+            reason: reason.to_string(),
+            created_at: now,
+            priority,
+            completed: false,
+        });
+        Ok(Txn::Commit(true))
+    })
 }
 
 /// Complete a review queue item (mark as done).
 pub fn complete_review(db_path: &Path, knowledge_uuid: &str) -> crate::error::Result<()> {
-    let mut data = crate::storage::load(db_path)?;
-    for item in &mut data.review_queue {
-        if item.knowledge_uuid == knowledge_uuid && !item.completed {
-            item.completed = true;
+    crate::storage::write(db_path, Scope::Knowledge, |data| {
+        for item in &mut data.review_queue {
+            if item.knowledge_uuid == knowledge_uuid && !item.completed {
+                item.completed = true;
+            }
         }
-    }
-    crate::storage::save_knowledge_only(db_path, &data)
+        Ok(Txn::Commit(()))
+    })
 }
 
 /// Auto-enqueue stale/conflict/duplicate items for review.
