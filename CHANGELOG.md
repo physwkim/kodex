@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.13.3 (2026-12-14)
+
+Claude memory sync now works and can run on every write. Before, the installed hook never fired, and running `kodex import` by hand appended every memory file again as new entries.
+
+- `kodex import` mirrors the memory files: one entry per file, keyed by a `memory-file:<path>` tag. A changed file updates its entry in place (uuid and links kept), a deleted file removes it, and a second run with the same files reports everything unchanged. Entries from older imports are adopted by title, so existing duplicates collapse on the first run.
+- `kodex import` runs inside the actor (`actor::call`), the single writer of `kodex.db`. A direct write from the CLI was lost on the actor's next save while a session was connected.
+- The PostToolUse hook is now `kodex import --hook` on `Write|Edit`. It reads the hook payload from stdin and imports only when the written file is in a memory directory (`MEMORY.md` included, so a removed memory is pruned). The old command read `$TOOL_INPUT`, which Claude Code does not set.
+- `kodex install claude` adds its PostToolUse and SessionStart hooks beside hooks that are already there, and replaces an older kodex hook, instead of skipping any event that already had one.
+
+Re-run `kodex install claude` after upgrading to replace the old hook.
+
 ## v0.13.2 (2026-05-02)
 
 `kodex install codex` now registers the MCP server automatically. Previously the codex platform fell through to the generic "MCP: not supported for this platform (manual setup needed)" message — only the skill file and git hooks were wired, and users had to hand-edit `~/.codex/config.toml`.
