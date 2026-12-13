@@ -324,6 +324,17 @@ pub fn run_actor() {
     // gets an actor of its own build.
     let started_as = exe_identity();
     let replaced = || started_as.is_some() && exe_identity() != started_as;
+    // Give way, too, once the socket file is removed or replaced: no client
+    // can reach this actor then, and its lock would keep a successor out.
+    // Bound, it keeps that inode in use, so the number is not reused.
+    let socket_identity = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&sock_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
+    let bound_as = socket_identity();
+    let unreachable = || socket_identity() != bound_as;
 
     let last_activity = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -358,7 +369,7 @@ pub fn run_actor() {
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if replaced() {
+                if replaced() || unreachable() {
                     break;
                 }
                 let idle = last_activity.lock().unwrap().elapsed().as_secs();

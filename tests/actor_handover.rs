@@ -637,3 +637,16 @@ fn actor_exits_only_after_the_fetch_counts_it_queued_land() {
         .unwrap();
     assert_eq!(fetches, 1);
 }
+
+#[test]
+fn actor_whose_socket_file_was_removed_gives_way() {
+    let sb = Sandbox::new();
+    let mut serve = Serve::start(&sb);
+    assert_answered(&serve.call(1), 1);
+    let old = sb.actor_pid();
+    // The connected serve keeps the old actor from idling out.
+    std::fs::remove_file(sb.sock()).unwrap();
+    assert_imported(&sb.import());
+    assert_ne!(sb.actor_pid(), old);
+    assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
+}
