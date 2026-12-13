@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.13.5 (2026-12-14)
+
+Community ids in `kodex.db` are now always the current partition of the stored graph.
+
+- `kodex cluster-only` stores the communities it computes. It used to print them and leave every node with its old id, and `kodex run` kept old ids for the nodes it did not re-extract while giving new nodes ids from a fresh partition, so unrelated nodes could share an id.
+- Louvain clustering keeps cliques whole. A wrong term in the gain of leaving a community made nodes oscillate between equal choices until the iteration cap, which split small clusters at random; it also converges about 4x faster on a 7.7k-node graph.
+
+The next `kodex run` or `kodex cluster-only` replaces the stored ids.
+
 ## v0.13.4 (2026-12-14)
 
 Concurrent writers no longer lose each other's changes, and replacing the binary no longer cuts a running session off from the actor.
