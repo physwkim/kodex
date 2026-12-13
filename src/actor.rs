@@ -223,8 +223,6 @@ fn exe_mtime() -> Option<std::time::SystemTime> {
 
 /// Run the actor (foreground, called by `kodex actor` command).
 pub fn run_actor() {
-    use std::os::unix::fs::MetadataExt;
-
     let sock_path = socket_path();
     let _ = std::fs::remove_file(&sock_path); // clean stale socket
     let _ = std::fs::create_dir_all(crate::registry::kodex_home());
@@ -236,9 +234,6 @@ pub fn run_actor() {
             return;
         }
     };
-    // The socket and pid file are removed at exit only while they are still
-    // this actor's: by then a successor may have replaced them.
-    let sock_ino = std::fs::metadata(&sock_path).map(|m| m.ino()).ok();
     let pid = std::process::id().to_string();
     let _ = std::fs::write(pid_path(), &pid);
 
@@ -296,12 +291,12 @@ pub fn run_actor() {
     }
 
     // Stop listening first, so clients start the successor while the
-    // requests already taken are answered here.
+    // requests already taken are answered here. The socket file is left for
+    // the successor to replace: by now it may be the successor's, and
+    // removing it would strand that actor.
     drop(listener);
-    if sock_ino.is_some() && std::fs::metadata(&sock_path).map(|m| m.ino()).ok() == sock_ino {
-        let _ = std::fs::remove_file(&sock_path);
-    }
     requests.drain();
+    // A successor may have written its pid since; at worst it goes missing.
     if std::fs::read_to_string(pid_path()).ok().as_deref() == Some(pid.as_str()) {
         let _ = std::fs::remove_file(pid_path());
     }
