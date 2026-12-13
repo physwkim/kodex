@@ -894,7 +894,7 @@ pub fn store_embeddings_bulk(db_path: &Path, rows: &[StoredEmbedding]) -> crate:
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| crate::error::KodexError::Other(format!("tx: {e}")))?;
     {
         let mut stmt = tx
@@ -984,7 +984,7 @@ pub fn store_chunks_bulk(db_path: &Path, rows: &[StoredChunk]) -> crate::error::
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| crate::error::KodexError::Other(format!("tx: {e}")))?;
     {
         let mut stmt = tx
@@ -1282,7 +1282,7 @@ pub fn prune_chunks_for_project(
     let prefix = format!("{project_name}/");
     let mut conn = open_db(db_path)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| crate::error::KodexError::Other(format!("tx: {e}")))?;
     let mut deleted = 0usize;
     {
@@ -1333,7 +1333,7 @@ pub fn prune_chunks_not_in(
 ) -> crate::error::Result<usize> {
     let mut conn = open_db(db_path)?;
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| crate::error::KodexError::Other(format!("tx: {e}")))?;
     let mut deleted = 0usize;
     {
@@ -1394,7 +1394,7 @@ pub fn store_chunk_embeddings_bulk(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| crate::error::KodexError::Other(format!("tx: {e}")))?;
     {
         let mut stmt = tx
@@ -2948,5 +2948,38 @@ mod tests {
         assert!(err.is_err());
         assert!(uuids(&db).is_empty());
         assert_eq!(generation(), before);
+    }
+
+    #[test]
+    fn chunk_prune_started_during_another_write_waits_for_it() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("kodex.db");
+        let chunk = StoredChunk {
+            id: "c-1".into(),
+            node_id: None,
+            file_path: "p/a.rs".into(),
+            start_line: 1,
+            end_line: 2,
+            language: None,
+            content: "x".into(),
+            content_hash: "h".into(),
+        };
+        store_chunks_bulk(&db, &[chunk]).unwrap();
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let db_a = db.clone();
+        let a = std::thread::spawn(move || {
+            write(&db_a, Scope::Knowledge, |d| {
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                d.knowledge.push(entry("a"));
+                Ok(Txn::Commit(()))
+            })
+            .unwrap();
+        });
+        wait_locked.recv().unwrap();
+        let pruned = prune_chunks_not_in(&db, &Default::default());
+        a.join().unwrap();
+        assert_eq!(pruned.unwrap(), 1);
+        assert_eq!(count_chunks(&db).unwrap(), 0);
     }
 }
