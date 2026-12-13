@@ -241,24 +241,59 @@ pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<ser
     }
 }
 
-/// How long a write to a client may block. A client that stops reading
-/// would otherwise hold an exiting actor forever: the drain waits for the
-/// answer it is writing, and the exit refusal for the connection.
+/// How long, once the actor is exiting, an answer to a client that is not
+/// reading may stall before its connection is shut: the drain waits for
+/// that answer. While the actor serves, a slow client is waited on.
 const CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The same for a refusal, one short line.
+const REFUSAL_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often a write blocked on a client wakes to see if the actor exits.
+const WRITE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The writing end of an actor connection, shared by its handler and the
 /// exiting actor.
 type ConnWriter = std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>;
 
-/// Write one line to a client, the only way the actor writes to one. A
-/// write that fails or times out partway shuts the connection, so the
+/// Write one line to a client, the only way the actor writes to one. It
+/// waits on a client that is slow to read while the actor serves; once the
+/// actor is exiting, a write that has stalled for `limit` is given up. A
+/// write that fails or is given up partway shuts the connection, so the
 /// client meets the cut line and EOF, never more bytes after the cut.
 fn write_line(
     writer: &std::sync::Mutex<std::os::unix::net::UnixStream>,
     line: &str,
+    requests: &Requests,
+    limit: std::time::Duration,
 ) -> std::io::Result<()> {
+    use std::io::ErrorKind;
     let mut w = writer.lock().unwrap();
-    let sent = writeln!(w, "{line}").and_then(|_| w.flush());
+    let bytes = format!("{line}\n").into_bytes();
+    let mut done = 0;
+    let mut stalled_since = None;
+    let sent = loop {
+        if done == bytes.len() {
+            break Ok(());
+        }
+        // The stream's write timeout is WRITE_POLL, so a blocked write
+        // returns at least that often.
+        match w.write(&bytes[done..]) {
+            Ok(0) => break Err(ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                done += n;
+                stalled_since = None;
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                let since = *stalled_since.get_or_insert_with(std::time::Instant::now);
+                if requests.draining() && since.elapsed() >= limit {
+                    break Err(e);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
     if sent.is_err() {
         let _ = w.shutdown(std::net::Shutdown::Both);
     }
@@ -290,12 +325,10 @@ impl Connections {
     /// The id answers no request: serves before 0.13.6, which do not know
     /// `NOT_STARTED`, drop it as a stray answer, where a null id they pass
     /// on to their client.
-    fn refuse_all(&self) {
+    fn refuse_all(&self, requests: &Requests) {
+        let line = refusal("kodex-actor-exiting".into()).to_string();
         for writer in self.open.lock().unwrap().1.values() {
-            // One short line; a client that cannot take it is not reading.
-            let timeout = Some(std::time::Duration::from_secs(1));
-            let _ = writer.lock().unwrap().set_write_timeout(timeout);
-            let _ = write_line(writer, &refusal("kodex-actor-exiting".into()).to_string());
+            let _ = write_line(writer, &line, requests, REFUSAL_WRITE_TIMEOUT);
             let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
         }
     }
@@ -318,6 +351,11 @@ impl Requests {
         }
         st.1 += 1;
         true
+    }
+
+    /// Whether the actor has stopped taking requests, being about to exit.
+    fn draining(&self) -> bool {
+        self.state.lock().unwrap().0
     }
 
     fn end(&self) {
@@ -432,7 +470,7 @@ pub fn run_actor() -> crate::error::Result<()> {
                 }
                 // Accepted streams must be blocking for BufReader::lines()
                 stream.set_nonblocking(false).ok();
-                stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT)).ok();
+                stream.set_write_timeout(Some(WRITE_POLL)).ok();
                 let Ok(writer) = stream.try_clone() else {
                     continue;
                 };
@@ -481,7 +519,7 @@ pub fn run_actor() -> crate::error::Result<()> {
     requests.drain();
     // Nothing is in progress, so every open connection has had its last
     // answer; what its client sent since, or sends now, was not started.
-    connections.refuse_all();
+    connections.refuse_all(&requests);
     // The requests are done: apply the fetch counts they queued.
     FETCHES.lock().unwrap().take();
     let _ = fetch_worker.join();
@@ -540,7 +578,12 @@ fn handle_connection(
                 .ok()
                 .and_then(|r| r.get("id").cloned())
                 .unwrap_or(serde_json::Value::Null);
-            let _ = write_line(writer, &refusal(id).to_string());
+            let _ = write_line(
+                writer,
+                &refusal(id).to_string(),
+                requests,
+                REFUSAL_WRITE_TIMEOUT,
+            );
             break;
         }
 
@@ -560,7 +603,7 @@ fn handle_connection(
                 )
             }
         };
-        let sent = write_line(writer, &response);
+        let sent = write_line(writer, &response, requests, CLIENT_WRITE_TIMEOUT);
         requests.end();
         if sent.is_err() {
             break;

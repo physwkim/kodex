@@ -760,3 +760,29 @@ fn serve_drops_an_answer_the_actor_cut_off() {
     let msg = reply["error"]["message"].as_str().unwrap_or_default();
     assert!(msg.contains("may or may not have been applied"), "{reply}");
 }
+
+#[test]
+fn serving_actor_waits_on_a_client_that_is_slow_to_read() {
+    let sb = Sandbox::new();
+    assert_imported(&sb.import());
+    let slow = std::os::unix::net::UnixStream::connect(sb.sock()).unwrap();
+    let mut writer = slow.try_clone().unwrap();
+    const N: usize = 20_000;
+    std::thread::spawn(move || {
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"version","params":{}}"#;
+        for _ in 0..N {
+            writeln!(writer, "{req}").unwrap();
+        }
+    });
+    // Longer than an exiting actor gives a client that is not reading.
+    std::thread::sleep(Duration::from_secs(11));
+    slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(&slow);
+    for i in 0..N {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&line)
+            .unwrap_or_else(|_| panic!("answer {i} of {N} cut: {line:?}"));
+        assert_eq!(answer["id"], 1);
+    }
+}
