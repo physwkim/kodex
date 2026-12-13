@@ -82,8 +82,9 @@ enum Outgoing {
     Connected(std::os::unix::net::UnixStream, Vec<String>),
 }
 
-/// Write requests to the current actor connection. A failed write shuts
-/// the connection, so the relay thread reconnects and resends.
+/// Write requests to the current actor connection. After a failed write
+/// it writes nothing more there; the relay sees the actor close it, and
+/// reads the answers already sent first.
 fn write_requests(requests: std::sync::mpsc::Receiver<Outgoing>) {
     let mut writer: Option<std::os::unix::net::UnixStream> = None;
     for msg in requests {
@@ -97,7 +98,6 @@ fn write_requests(requests: std::sync::mpsc::Receiver<Outgoing>) {
         if let Some(w) = writer.as_mut() {
             let written = lines.iter().try_for_each(|l| writeln!(w, "{l}"));
             if written.and_then(|_| w.flush()).is_err() {
-                let _ = w.shutdown(std::net::Shutdown::Both);
                 writer = None;
             }
         }
