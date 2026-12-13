@@ -872,8 +872,14 @@ mod tests {
 
         install_mcp_codex(dir.path());
         let text = std::fs::read_to_string(&config).unwrap();
-        assert!(text.contains("[projects.\"/foo/bar\"]"), "lost prior section: {text}");
-        assert!(text.contains("[mcp_servers.kodex]"), "missing kodex section: {text}");
+        assert!(
+            text.contains("[projects.\"/foo/bar\"]"),
+            "lost prior section: {text}"
+        );
+        assert!(
+            text.contains("[mcp_servers.kodex]"),
+            "missing kodex section: {text}"
+        );
     }
 
     #[test]
@@ -900,8 +906,14 @@ mod tests {
         assert!(report.contains("removed"), "report: {report}");
 
         let text = std::fs::read_to_string(&config).unwrap();
-        assert!(!text.contains("[mcp_servers.kodex]"), "kodex left behind: {text}");
-        assert!(text.contains("[projects.\"/foo/bar\"]"), "lost prior section: {text}");
+        assert!(
+            !text.contains("[mcp_servers.kodex]"),
+            "kodex left behind: {text}"
+        );
+        assert!(
+            text.contains("[projects.\"/foo/bar\"]"),
+            "lost prior section: {text}"
+        );
     }
 
     #[test]
