@@ -370,7 +370,9 @@ pub fn append_knowledge_with_uuid(
             "Database does not exist. Run `kodex run` first.".to_string(),
         ));
     }
-    let scope = if related_nodes.is_some() || knowledge_uuid.is_some() {
+    // Linking snapshots the nodes' hashes and auto-linking matches their
+    // labels; only a plain reinforce by uuid needs no graph.
+    let scope = if related_nodes.is_none() && knowledge_uuid.is_some() {
         Scope::Knowledge
     } else {
         Scope::KnowledgeOverGraph

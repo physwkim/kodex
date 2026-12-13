@@ -1441,7 +1441,7 @@ pub fn validate_knowledge(
     knowledge_uuid: &str,
     note: Option<&str>,
 ) -> crate::error::Result<()> {
-    crate::storage::write(db_path, Scope::Knowledge, |data| {
+    crate::storage::write(db_path, Scope::KnowledgeOverGraph, |data| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1523,7 +1523,7 @@ pub fn link_knowledge_to_nodes(
     node_uuids: &[String],
     relation: &str,
 ) -> crate::error::Result<()> {
-    crate::storage::write(db_path, Scope::Knowledge, |data| {
+    crate::storage::write(db_path, Scope::KnowledgeOverGraph, |data| {
         // Verify knowledge exists
         if !data.knowledge.iter().any(|k| k.uuid == knowledge_uuid) {
             return Err(crate::error::KodexError::Other(format!(
@@ -2797,6 +2797,78 @@ mod tests {
         let communities = crate::cluster::cluster(&graph);
         crate::storage::save_db(&graph, &communities, &db_path).unwrap();
         db_path
+    }
+
+    #[test]
+    fn node_links_snapshot_the_linked_nodes_current_hash() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("test.db");
+        let set_hash = |hash: &str| {
+            let node = crate::types::Node {
+                id: "id-n".into(),
+                label: "N".into(),
+                file_type: crate::types::FileType::Code,
+                source_file: "p/n.rs".into(),
+                source_location: None,
+                confidence: None,
+                confidence_score: None,
+                community: None,
+                norm_label: None,
+                degree: None,
+                uuid: Some("node-n".into()),
+                fingerprint: None,
+                logical_key: Some("p::n".into()),
+                body_hash: Some(hash.into()),
+            };
+            crate::storage::write(&db, Scope::All, |d| {
+                d.extraction.nodes = vec![node];
+                Ok(Txn::Commit(()))
+            })
+            .unwrap();
+        };
+        let snapshot = |k: &str| {
+            let data = crate::storage::load_knowledge_only(&db).unwrap();
+            let l = data
+                .links
+                .iter()
+                .find(|l| l.knowledge_uuid == k && l.node_uuid == "node-n")
+                .unwrap();
+            (l.linked_body_hash.clone(), l.linked_logical_key.clone())
+        };
+        let h = |s: &str| (s.to_string(), "p::n".to_string());
+        set_hash("h1");
+
+        let nodes = ["node-n".to_string()];
+        let k1 = learn_with_uuid(
+            &db,
+            None,
+            KnowledgeType::Pattern,
+            "first",
+            "d",
+            Some(&nodes),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(snapshot(&k1), h("h1"));
+
+        let k2 = learn_with_uuid(
+            &db,
+            None,
+            KnowledgeType::Decision,
+            "second",
+            "d",
+            Some(&[]),
+            &[],
+            None,
+        )
+        .unwrap();
+        link_knowledge_to_nodes(&db, &k2, &nodes, "uses").unwrap();
+        assert_eq!(snapshot(&k2), h("h1"));
+
+        set_hash("h2");
+        validate_knowledge(&db, &k1, None).unwrap();
+        assert_eq!(snapshot(&k1), h("h2"));
     }
 
     #[test]
