@@ -267,10 +267,13 @@ impl Connections {
     }
 
     /// Refuse whatever comes next on every open connection, and close it.
+    /// The id answers no request: serves before 0.13.6, which do not know
+    /// `NOT_STARTED`, drop it as a stray answer, where a null id they pass
+    /// on to their client.
     fn refuse_all(&self) {
         for writer in self.open.lock().unwrap().1.values() {
             let mut w = writer.lock().unwrap();
-            let _ = writeln!(w, "{}", refusal(serde_json::Value::Null));
+            let _ = writeln!(w, "{}", refusal("kodex-actor-exiting".into()));
             let _ = w.shutdown(std::net::Shutdown::Both);
         }
     }

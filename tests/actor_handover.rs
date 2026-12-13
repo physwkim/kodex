@@ -685,5 +685,7 @@ fn exiting_actor_tells_an_idle_connection_it_started_nothing_more() {
     reader.read_line(&mut line).unwrap();
     let msg: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
     assert!(kodex::actor::not_started(&msg), "{line:?}");
+    // Serves before 0.13.6 pass a null-id message on to their client.
+    assert!(!msg["id"].is_null(), "{line:?}");
     assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
 }
