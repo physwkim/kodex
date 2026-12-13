@@ -118,6 +118,12 @@ pub fn connect() -> crate::error::Result<std::os::unix::net::UnixStream> {
 /// left unanswered any other way may have been applied, and is not resent.
 pub const NOT_STARTED: i64 = -32010;
 
+/// An answer saying the request with this id was not started.
+fn refusal(id: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": NOT_STARTED, "message": "kodex actor exiting; not started"}})
+}
+
 /// Whether an actor response is a `NOT_STARTED` refusal.
 pub fn not_started(response: &serde_json::Value) -> bool {
     response["error"]["code"].as_i64() == Some(NOT_STARTED)
@@ -235,6 +241,41 @@ pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<ser
     }
 }
 
+/// The writing end of an actor connection, shared by its handler and the
+/// exiting actor.
+type ConnWriter = std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>;
+
+/// The open connections, so the exiting actor can tell each one, after its
+/// last answer, that nothing more was started on it: its client then never
+/// meets a bare EOF, which would leave a request it sent in doubt.
+#[derive(Default)]
+struct Connections {
+    open: std::sync::Mutex<(u64, std::collections::HashMap<u64, ConnWriter>)>,
+}
+
+impl Connections {
+    fn open(&self, writer: ConnWriter) -> u64 {
+        let mut open = self.open.lock().unwrap();
+        open.0 += 1;
+        let id = open.0;
+        open.1.insert(id, writer);
+        id
+    }
+
+    fn close(&self, id: u64) {
+        self.open.lock().unwrap().1.remove(&id);
+    }
+
+    /// Refuse whatever comes next on every open connection, and close it.
+    fn refuse_all(&self) {
+        for writer in self.open.lock().unwrap().1.values() {
+            let mut w = writer.lock().unwrap();
+            let _ = writeln!(w, "{}", refusal(serde_json::Value::Null));
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// Requests in progress, and whether the actor has stopped taking new ones.
 #[derive(Default)]
 struct Requests {
@@ -339,6 +380,7 @@ pub fn run_actor() {
     let last_activity = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let requests = std::sync::Arc::new(Requests::default());
+    let connections = std::sync::Arc::new(Connections::default());
     let (fetch_jobs, queued) = std::sync::mpsc::channel::<FetchJob>();
     *FETCHES.lock().unwrap() = Some(fetch_jobs);
     let fetch_worker = std::thread::spawn(move || {
@@ -357,13 +399,20 @@ pub fn run_actor() {
                 }
                 // Accepted streams must be blocking for BufReader::lines()
                 stream.set_nonblocking(false).ok();
+                let Ok(writer) = stream.try_clone() else {
+                    continue;
+                };
+                let writer = std::sync::Arc::new(std::sync::Mutex::new(writer));
+                let conn = connections.open(writer.clone());
                 *last_activity.lock().unwrap() = std::time::Instant::now();
                 let la = last_activity.clone();
                 let ac = active_connections.clone();
                 let rq = requests.clone();
+                let cs = connections.clone();
                 ac.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 std::thread::spawn(move || {
-                    handle_connection(stream, &rq);
+                    handle_connection(stream, &writer, &rq);
+                    cs.close(conn);
                     ac.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     *la.lock().unwrap() = std::time::Instant::now();
                 });
@@ -394,6 +443,9 @@ pub fn run_actor() {
     drop(lock);
     drop(listener);
     requests.drain();
+    // Nothing is in progress, so every open connection has had its last
+    // answer; what its client sent since, or sends now, was not started.
+    connections.refuse_all();
     // The requests are done: apply the fetch counts they queued.
     FETCHES.lock().unwrap().take();
     let _ = fetch_worker.join();
@@ -427,13 +479,12 @@ fn record_fetches(db_path: &std::path::Path, uuids: Vec<String>) {
 }
 
 /// Handle a single client connection (one JSON-RPC request per line).
-fn handle_connection(stream: std::os::unix::net::UnixStream, requests: &Requests) {
-    let reader_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let reader = BufReader::new(reader_stream);
-    let mut writer = stream;
+fn handle_connection(
+    stream: std::os::unix::net::UnixStream,
+    writer: &std::sync::Mutex<std::os::unix::net::UnixStream>,
+    requests: &Requests,
+) {
+    let reader = BufReader::new(stream);
 
     for line in reader.lines() {
         let line = match line {
@@ -452,9 +503,7 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, requests: &Requests
                 .ok()
                 .and_then(|r| r.get("id").cloned())
                 .unwrap_or(serde_json::Value::Null);
-            let refusal = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
-                "code": NOT_STARTED, "message": "kodex actor exiting; not started"}});
-            let _ = writeln!(writer, "{refusal}");
+            let _ = writeln!(writer.lock().unwrap(), "{}", refusal(id));
             break;
         }
 
@@ -474,7 +523,10 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, requests: &Requests
                 )
             }
         };
-        let sent = writeln!(writer, "{response}").and_then(|_| writer.flush());
+        let sent = {
+            let mut w = writer.lock().unwrap();
+            writeln!(w, "{response}").and_then(|_| w.flush())
+        };
         requests.end();
         if sent.is_err() {
             break;

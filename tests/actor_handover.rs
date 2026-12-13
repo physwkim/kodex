@@ -650,3 +650,18 @@ fn actor_whose_socket_file_was_removed_gives_way() {
     assert_ne!(sb.actor_pid(), old);
     assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
 }
+
+#[test]
+fn exiting_actor_tells_an_idle_connection_it_started_nothing_more() {
+    let sb = Sandbox::new();
+    assert_imported(&sb.import());
+    let old = sb.actor_pid();
+    let idle = std::os::unix::net::UnixStream::connect(sb.sock()).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sb.replace_exe();
+    let mut line = String::new();
+    BufReader::new(&idle).read_line(&mut line).unwrap();
+    let msg: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+    assert!(kodex::actor::not_started(&msg), "{line:?}");
+    assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
+}
