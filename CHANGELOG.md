@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.13.6 (2026-12-14)
+
+The actor handover added in 0.13.4 no longer runs a request twice, drops one or stalls, and failed commands exit non-zero.
+
+- A request goes to the next actor only when the old one provably did not start it: a draining actor refuses with `NOT_STARTED`, on idle connections too when it exits, and a request an actor may have applied before it died is answered with an error instead of being run again.
+- `kodex serve` no longer deadlocks with large requests and answers in flight, answers everything it forwarded before exiting on stdin EOF, exits once its client is gone, and passes on only whole answers.
+- A replaced binary is detected through symlinks and with its mtime kept, only the holder of `kodex.lock` binds the socket, an actor whose socket file is removed gives way, and a call uses another install's actor at once instead of failing after 5 s.
+- Recall no longer waits for a graph write to release the database: fetch counts are applied by one worker that the actor finishes before it exits.
+- A slow client is waited on while the actor serves; once the actor exits, a client that has stopped reading gets 10 s before its connection is closed.
+- Error answers whose message holds a quote or a newline are valid JSON.
+- Every failing command exits non-zero, `kodex import` (the memory hook) included; `kodex run` still runs its remaining steps first.
+
+Sessions keep the `kodex serve` they started with; restart them once.
+
 ## v0.13.5 (2026-12-14)
 
 Community ids in `kodex.db` are now always the current partition of the stored graph.
