@@ -726,3 +726,37 @@ fn actor_exits_even_when_a_client_stopped_reading() {
     );
     drop(flood);
 }
+
+#[test]
+fn serve_drops_an_answer_the_actor_cut_off() {
+    let sb = Sandbox::new();
+    // Answers `version`, then writes half of the next answer and closes,
+    // as an actor does when that write times out.
+    let listener = UnixListener::bind(sb.sock()).unwrap();
+    let sock = sb.sock();
+    std::thread::spawn(move || loop {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let Some(Ok(hello)) = lines.next() else {
+            continue;
+        };
+        let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+        let reply = serde_json::json!({"jsonrpc": "2.0", "id": hello["id"],
+            "result": {"version": env!("CARGO_PKG_VERSION")}});
+        writeln!(writer, "{reply}").unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let answer = serde_json::json!({"jsonrpc": "2.0", "id": request["id"],
+            "result": {"nodes": 0, "pad": "x".repeat(100)}})
+        .to_string();
+        write!(writer, "{}", &answer[..answer.len() / 2]).unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        return;
+    });
+    let mut serve = Serve::start(&sb);
+    let reply = serve.call(7);
+    assert_eq!(reply["id"], 7, "{reply}");
+    let msg = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("may or may not have been applied"), "{reply}");
+}

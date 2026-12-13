@@ -169,13 +169,19 @@ impl ActorLink {
             let mut refused = false;
             for line in reader.lines() {
                 let Ok(l) = line else { break };
+                // Only whole messages go on: a line that is not JSON is the
+                // part of an answer written before the actor's write timed
+                // out, and the connection ends there.
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(&l) else {
+                    continue;
+                };
                 // An exiting actor refuses a request and closes; it started
                 // nothing from there on, so all that is pending is resent.
-                if serde_json::from_str(&l).is_ok_and(|r| kodex::actor::not_started(&r)) {
+                if kodex::actor::not_started(&msg) {
                     refused = true;
                     continue;
                 }
-                let id = json_id(&l);
+                let id = msg.get("id").map(|id| id.to_string());
                 if self.awaits(id.as_deref()) {
                     emit(&wrap_actor_response(&l));
                     self.settle(id.as_slice());

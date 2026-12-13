@@ -250,6 +250,21 @@ const CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// exiting actor.
 type ConnWriter = std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>;
 
+/// Write one line to a client, the only way the actor writes to one. A
+/// write that fails or times out partway shuts the connection, so the
+/// client meets the cut line and EOF, never more bytes after the cut.
+fn write_line(
+    writer: &std::sync::Mutex<std::os::unix::net::UnixStream>,
+    line: &str,
+) -> std::io::Result<()> {
+    let mut w = writer.lock().unwrap();
+    let sent = writeln!(w, "{line}").and_then(|_| w.flush());
+    if sent.is_err() {
+        let _ = w.shutdown(std::net::Shutdown::Both);
+    }
+    sent
+}
+
 /// The open connections, so the exiting actor can tell each one, after its
 /// last answer, that nothing more was started on it: its client then never
 /// meets a bare EOF, which would leave a request it sent in doubt.
@@ -277,11 +292,11 @@ impl Connections {
     /// on to their client.
     fn refuse_all(&self) {
         for writer in self.open.lock().unwrap().1.values() {
-            let mut w = writer.lock().unwrap();
             // One short line; a client that cannot take it is not reading.
-            let _ = w.set_write_timeout(Some(std::time::Duration::from_secs(1)));
-            let _ = writeln!(w, "{}", refusal("kodex-actor-exiting".into()));
-            let _ = w.shutdown(std::net::Shutdown::Both);
+            let timeout = Some(std::time::Duration::from_secs(1));
+            let _ = writer.lock().unwrap().set_write_timeout(timeout);
+            let _ = write_line(writer, &refusal("kodex-actor-exiting".into()).to_string());
+            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
         }
     }
 }
@@ -525,7 +540,7 @@ fn handle_connection(
                 .ok()
                 .and_then(|r| r.get("id").cloned())
                 .unwrap_or(serde_json::Value::Null);
-            let _ = writeln!(writer.lock().unwrap(), "{}", refusal(id));
+            let _ = write_line(writer, &refusal(id).to_string());
             break;
         }
 
@@ -545,10 +560,7 @@ fn handle_connection(
                 )
             }
         };
-        let sent = {
-            let mut w = writer.lock().unwrap();
-            writeln!(w, "{response}").and_then(|_| w.flush())
-        };
+        let sent = write_line(writer, &response);
         requests.end();
         if sent.is_err() {
             break;
