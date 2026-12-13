@@ -689,3 +689,29 @@ fn exiting_actor_tells_an_idle_connection_it_started_nothing_more() {
     assert!(!msg["id"].is_null(), "{line:?}");
     assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
 }
+
+#[test]
+fn actor_exits_even_when_a_client_stopped_reading() {
+    let sb = Sandbox::new();
+    assert_imported(&sb.import());
+    let old = sb.actor_pid();
+    // Requests sent and answers never read, until the actor blocks writing
+    // one with the request still in progress.
+    let flood = std::os::unix::net::UnixStream::connect(sb.sock()).unwrap();
+    let mut writer = flood.try_clone().unwrap();
+    std::thread::spawn(move || {
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"version","params":{}}"#;
+        for _ in 0..100_000 {
+            if writeln!(writer, "{req}").is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    sb.replace_exe();
+    assert!(
+        gone_within(old, Duration::from_secs(15)),
+        "actor {old} left"
+    );
+    drop(flood);
+}

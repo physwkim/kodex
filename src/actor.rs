@@ -241,6 +241,11 @@ pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<ser
     }
 }
 
+/// How long a write to a client may block. A client that stops reading
+/// would otherwise hold an exiting actor forever: the drain waits for the
+/// answer it is writing, and the exit refusal for the connection.
+const CLIENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The writing end of an actor connection, shared by its handler and the
 /// exiting actor.
 type ConnWriter = std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>;
@@ -273,6 +278,8 @@ impl Connections {
     fn refuse_all(&self) {
         for writer in self.open.lock().unwrap().1.values() {
             let mut w = writer.lock().unwrap();
+            // One short line; a client that cannot take it is not reading.
+            let _ = w.set_write_timeout(Some(std::time::Duration::from_secs(1)));
             let _ = writeln!(w, "{}", refusal("kodex-actor-exiting".into()));
             let _ = w.shutdown(std::net::Shutdown::Both);
         }
@@ -402,6 +409,7 @@ pub fn run_actor() {
                 }
                 // Accepted streams must be blocking for BufReader::lines()
                 stream.set_nonblocking(false).ok();
+                stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT)).ok();
                 let Ok(writer) = stream.try_clone() else {
                     continue;
                 };
