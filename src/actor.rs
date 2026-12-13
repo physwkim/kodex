@@ -258,7 +258,8 @@ type ConnWriter = std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream
 
 /// Write one line to a client, the only way the actor writes to one. It
 /// waits on a client that is slow to read while the actor serves; once the
-/// actor is exiting, a write that has stalled for `limit` is given up. A
+/// actor is exiting, it gives the write `limit` more, counted from when it
+/// first finds the actor exiting, however long it stalled before. A
 /// write that fails or is given up partway shuts the connection, so the
 /// client meets the cut line and EOF, never more bytes after the cut.
 fn write_line(
@@ -285,9 +286,11 @@ fn write_line(
                 stalled_since = None;
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                let since = *stalled_since.get_or_insert_with(std::time::Instant::now);
-                if requests.draining() && since.elapsed() >= limit {
-                    break Err(e);
+                if requests.draining() {
+                    let since = *stalled_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= limit {
+                        break Err(e);
+                    }
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}

@@ -786,3 +786,48 @@ fn serving_actor_waits_on_a_client_that_is_slow_to_read() {
         assert_eq!(answer["id"], 1);
     }
 }
+
+#[test]
+fn exiting_actor_gives_a_client_already_slow_the_full_write_limit() {
+    let sb = Sandbox::new();
+    assert_imported(&sb.import());
+    let old = sb.actor_pid();
+    let slow = std::os::unix::net::UnixStream::connect(sb.sock()).unwrap();
+    let mut writer = slow.try_clone().unwrap();
+    const N: usize = 20_000;
+    std::thread::spawn(move || {
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"version","params":{}}"#;
+        for _ in 0..N {
+            if writeln!(writer, "{req}").is_err() {
+                break;
+            }
+        }
+    });
+    // Stalled longer than the write limit before the exit starts, then
+    // back to reading well within the limit after it.
+    std::thread::sleep(Duration::from_millis(10_500));
+    sb.replace_exe();
+    std::thread::sleep(Duration::from_millis(1_500));
+    slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(&slow);
+    let mut answered = 0;
+    for _ in 0..N {
+        let mut line = String::new();
+        if let Err(e) = reader.read_line(&mut line) {
+            panic!("connection cut after {answered} answers: {e}");
+        }
+        match serde_json::from_str::<serde_json::Value>(&line) {
+            Ok(answer) if answer["id"] == 1 => answered += 1,
+            // The exit refusal: what the actor had not started yet.
+            Ok(answer) if kodex::actor::not_started(&answer) => break,
+            _ => panic!("answer {answered} was cut: {line:?}"),
+        }
+    }
+    assert!(answered > 0);
+    drop(reader);
+    drop(slow);
+    assert!(
+        gone_within(old, Duration::from_secs(15)),
+        "actor {old} left"
+    );
+}
