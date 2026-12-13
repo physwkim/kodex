@@ -365,11 +365,9 @@ fn cli_call_moves_on_when_the_actor_goes_between_version_and_request() {
     sb.actor_pid();
 }
 
-#[test]
-fn cli_call_falls_back_to_an_actor_of_another_version_that_stays() {
-    let sb = Sandbox::new();
-    // Another install's actor: a different version whose executable is
-    // never replaced, so it never gives way.
+/// An actor that stays: it answers `version` with `hello` and any other
+/// request as an import that changed nothing.
+fn staying_fake_actor(sb: &Sandbox, hello: serde_json::Value) {
     let listener = UnixListener::bind(sb.sock()).unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -378,7 +376,7 @@ fn cli_call_falls_back_to_an_actor_of_another_version_that_stays() {
             for line in BufReader::new(stream).lines().map_while(Result::ok) {
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let result = if req["method"] == "version" {
-                    serde_json::json!({"version": "0.0.1"})
+                    hello.clone()
                 } else {
                     serde_json::json!({"added": 0, "updated": 0, "removed": 0, "unchanged": 0})
                 };
@@ -388,10 +386,34 @@ fn cli_call_falls_back_to_an_actor_of_another_version_that_stays() {
             }
         }
     });
+}
+
+#[test]
+fn cli_call_falls_back_to_an_actor_of_another_version_that_stays() {
+    let sb = Sandbox::new();
+    // Of this install but another build, and its executable is never
+    // replaced, so it never gives way.
+    staying_fake_actor(&sb, serde_json::json!({"version": "0.0.1"}));
     let started = Instant::now();
     assert_imported(&sb.import());
     assert!(
         started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn cli_call_uses_another_installs_actor_without_waiting() {
+    let sb = Sandbox::new();
+    staying_fake_actor(
+        &sb,
+        serde_json::json!({"version": "0.0.1", "exe": "/elsewhere/bin/kodex"}),
+    );
+    let started = Instant::now();
+    assert_imported(&sb.import());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
         "{:?}",
         started.elapsed()
     );

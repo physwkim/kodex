@@ -198,7 +198,8 @@ const HANDOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// result. An actor of another build (one that predates the `version`
 /// method answers it with an error) is given `HANDOVER_TIMEOUT` to exit,
 /// as one does once its executable is replaced, and be succeeded by one of
-/// this build; one that stays, such as another install's, is used as is.
+/// this build; one that stays is then used as is, and one that reports
+/// another executable, another install's, at once.
 /// A request the actor did not start goes to the next one.
 pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
     let mut deadline = None;
@@ -208,7 +209,12 @@ pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<ser
         let deadline =
             *deadline.get_or_insert_with(|| std::time::Instant::now() + HANDOVER_TIMEOUT);
         let in_time = std::time::Instant::now() < deadline;
-        if handshake["result"]["version"].as_str() == Some(VERSION) || !in_time {
+        let hello = &handshake["result"];
+        let same_build = hello["version"].as_str() == Some(VERSION);
+        let other_install = hello["exe"]
+            .as_str()
+            .is_some_and(|exe| std::path::Path::new(exe) != exe_path());
+        if same_build || other_install || !in_time {
             match round_trip(&stream, method, params.clone()) {
                 Reply::Answered(response) => return result_of(response),
                 Reply::NotStarted => {}
@@ -1984,7 +1990,9 @@ fn process_request(input: &str) -> String {
             Ok(report) => serde_json::json!(report),
             Err(e) => return error_response(&id, &e.to_string()),
         },
-        "version" => serde_json::json!({ "version": VERSION }),
+        "version" => {
+            serde_json::json!({ "version": VERSION, "exe": exe_path().to_string_lossy() })
+        }
         _ => serde_json::json!({"error": format!("Unknown method: {method}")}),
     };
 
