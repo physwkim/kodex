@@ -667,11 +667,22 @@ fn exiting_actor_tells_an_idle_connection_it_started_nothing_more() {
     let sb = Sandbox::new();
     assert_imported(&sb.import());
     let old = sb.actor_pid();
-    let idle = std::os::unix::net::UnixStream::connect(sb.sock()).unwrap();
+    let mut idle = std::os::unix::net::UnixStream::connect(sb.sock()).unwrap();
     idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    sb.replace_exe();
+    let mut reader = BufReader::new(idle.try_clone().unwrap());
+    // Answered, so accepted: a connection still queued when the executable
+    // is replaced is closed unaccepted instead.
+    writeln!(
+        idle,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"version","params":{{}}}}"#
+    )
+    .unwrap();
     let mut line = String::new();
-    BufReader::new(&idle).read_line(&mut line).unwrap();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("\"version\""), "{line:?}");
+    sb.replace_exe();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
     let msg: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
     assert!(kodex::actor::not_started(&msg), "{line:?}");
     assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
