@@ -110,7 +110,7 @@ pub fn connect() -> crate::error::Result<std::os::unix::net::UnixStream> {
 }
 
 /// One request/response round trip on an actor connection; `None` if the
-/// actor closed it unanswered, as one that is exiting does.
+/// connection closed or broke unanswered, as it does with an exiting actor.
 fn round_trip(
     stream: &std::os::unix::net::UnixStream,
     method: &str,
@@ -119,9 +119,13 @@ fn round_trip(
     let request =
         serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
     let mut writer = stream;
-    writeln!(writer, "{request}")?;
     let mut line = String::new();
-    if BufReader::new(stream).read_line(&mut line)? == 0 {
+    // A broken connection is an unanswered request too: an actor that
+    // stops reading never started it.
+    let answered = writeln!(writer, "{request}")
+        .and_then(|_| BufReader::new(stream).read_line(&mut line))
+        .is_ok_and(|n| n > 0);
+    if !answered {
         return Ok(None);
     }
     let response: serde_json::Value = serde_json::from_str(&line)?;

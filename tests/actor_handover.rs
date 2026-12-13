@@ -270,3 +270,32 @@ fn repointed_symlink_install_gets_a_fresh_actor() {
     assert_imported(&sb.import());
     assert_ne!(sb.actor_pid(), old);
 }
+
+#[test]
+fn cli_call_moves_on_when_the_actor_goes_between_version_and_request() {
+    let sb = Sandbox::new();
+    // Answers `version` as this build, but has stopped reading, so the
+    // request write fails (EPIPE) as it does against an actor that exits
+    // right after the handshake.
+    let listener = UnixListener::bind(sb.sock()).unwrap();
+    let sock = sb.sock();
+    let fake = std::thread::spawn(move || loop {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            continue;
+        }
+        stream.shutdown(std::net::Shutdown::Read).unwrap();
+        let reply = serde_json::json!({"jsonrpc": "2.0", "id": 1,
+            "result": {"version": env!("CARGO_PKG_VERSION")}});
+        writeln!(&stream, "{reply}").unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        return line;
+    });
+    let out = sb.import();
+    assert!(fake.join().unwrap().contains("\"version\""));
+    assert_imported(&out);
+    sb.actor_pid();
+}
