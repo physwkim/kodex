@@ -71,6 +71,17 @@ impl Drop for Sandbox {
         for pid in self.pids.borrow().iter() {
             let _ = Command::new("kill").arg(pid.to_string()).status();
         }
+        // Also any actor a serve spawned that the test did not record.
+        let exe = self.exe();
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+            if argv0 == exe.as_os_str().as_encoded_bytes() {
+                let _ = Command::new("kill").arg(entry.file_name()).status();
+            }
+        }
     }
 }
 
