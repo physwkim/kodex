@@ -449,3 +449,50 @@ fn recall_answers_while_a_write_holds_the_lock_and_still_counts_the_fetch() {
     }
     assert_eq!(fetches(), 1);
 }
+
+/// An actor that answers each request after `delay`, with `{"nodes": 0}`.
+fn slow_fake_actor(sb: &Sandbox, delay: Duration) {
+    let listener = UnixListener::bind(sb.sock()).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    std::thread::sleep(delay);
+                    let reply = serde_json::json!({"jsonrpc": "2.0", "id": req["id"],
+                        "result": {"nodes": 0}});
+                    let _ = writeln!(writer, "{reply}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn serve_exits_when_its_client_is_gone_with_a_request_pending() {
+    let sb = Sandbox::new();
+    slow_fake_actor(&sb, Duration::from_millis(300));
+    let mut child = sb
+        .kodex(&["serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().unwrap();
+    let req = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "graph_stats", "arguments": {}}});
+    writeln!(stdin, "{req}").unwrap();
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let exited = child.try_wait().unwrap().is_some();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(exited, "serve kept running with nobody to answer");
+}

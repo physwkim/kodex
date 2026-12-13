@@ -40,8 +40,7 @@ pub fn serve(_graph_path: &Path) {
                 // Check if this is an MCP protocol message we handle locally
                 if let Some(response) = handle_mcp_protocol(trimmed) {
                     if !response.is_empty() {
-                        println!("{response}");
-                        let _ = std::io::stdout().flush();
+                        emit(&response);
                     }
                     continue;
                 }
@@ -144,8 +143,7 @@ impl ActorLink {
                 let Ok(l) = line else { break };
                 let id = json_id(&l);
                 if self.awaits(id.as_deref()) {
-                    println!("{}", wrap_actor_response(&l));
-                    let _ = std::io::stdout().flush();
+                    emit(&wrap_actor_response(&l));
                     self.settle(id.as_slice());
                 }
             }
@@ -171,11 +169,10 @@ impl ActorLink {
                         st.pending.iter().map(|(id, _)| id.clone()).collect()
                     };
                     for id in &ids {
-                        println!(
+                        emit(&format!(
                             r#"{{"jsonrpc":"2.0","error":{{"code":-32000,"message":"kodex actor unavailable"}},"id":{id}}}"#
-                        );
+                        ));
                     }
-                    let _ = std::io::stdout().flush();
                     self.settle(&ids);
                     let mut st = self.state.lock().unwrap();
                     while st.pending.is_empty() {
@@ -213,6 +210,15 @@ impl ActorLink {
         if st.pending.is_empty() {
             self.all_answered.notify_all();
         }
+    }
+}
+
+/// Write one message to the client. Once stdout is gone nothing can be
+/// answered, so serve ends rather than wait on answers nobody reads.
+fn emit(line: &str) {
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+        std::process::exit(0);
     }
 }
 
