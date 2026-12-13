@@ -72,7 +72,10 @@ pub fn louvain_communities(graph: &KodexGraph) -> HashMap<String, usize> {
 
             // Find community with maximum modularity gain
             let ki_in_current = comm_weights.get(&current_comm).copied().unwrap_or(0.0);
-            let sc = sigma_tot.get(&current_comm).copied().unwrap_or(0.0);
+            // The current community's total without this node: counting its
+            // own degree made leaving look cheap, so nodes oscillated between
+            // equal candidates and cliques ended up split.
+            let sc = sigma_tot.get(&current_comm).copied().unwrap_or(0.0) - ki;
             let remove_cost = ki_in_current / m2 - (sc * ki) / (m2 * m2);
 
             let mut best_comm = current_comm;

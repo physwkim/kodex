@@ -116,4 +116,21 @@ mod tests {
         let total: usize = communities.values().map(|v| v.len()).sum();
         assert_eq!(total, 5);
     }
+
+    #[test]
+    fn test_cluster_keeps_each_clique_whole() {
+        let g = make_graph();
+        // Node and candidate order vary run to run; every order must agree.
+        for _ in 0..20 {
+            let mut parts: Vec<Vec<String>> = cluster(&g)
+                .into_values()
+                .map(|mut v| {
+                    v.sort();
+                    v
+                })
+                .collect();
+            parts.sort();
+            assert_eq!(parts, [vec!["a", "b", "c"], vec!["d", "e"]]);
+        }
+    }
 }
