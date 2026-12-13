@@ -573,9 +573,9 @@ fn process_request(input: &str) -> String {
     let req: serde_json::Value = match serde_json::from_str(input) {
         Ok(v) => v,
         Err(e) => {
-            return format!(
-                r#"{{"jsonrpc":"2.0","error":{{"code":-32700,"message":"Parse error: {e}"}},"id":null}}"#
-            )
+            return serde_json::json!({"jsonrpc": "2.0", "id": null,
+                "error": {"code": -32700, "message": format!("Parse error: {e}")}})
+            .to_string()
         }
     };
 
@@ -2550,10 +2550,8 @@ fn call_direction_handler(
 }
 
 fn error_response(id: &serde_json::Value, msg: &str) -> String {
-    format!(
-        r#"{{"jsonrpc":"2.0","error":{{"code":-32000,"message":"{msg}"}},"id":{}}}"#,
-        serde_json::to_string(id).unwrap_or_default(),
-    )
+    serde_json::json!({"jsonrpc": "2.0", "error": {"code": -32000, "message": msg}, "id": id})
+        .to_string()
 }
 
 fn extract_string_array(params: &serde_json::Value, key: &str) -> Vec<String> {
@@ -2737,5 +2735,22 @@ mod tests {
 
         let ranked = rank_chunks(&q, &embeddings, &map, None, None, 10);
         assert!(ranked.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    #[test]
+    fn error_answers_are_valid_json_whatever_the_message() {
+        let msg = "no match for from label: \"main\"\nand a \\ backslash";
+        let answer: serde_json::Value =
+            serde_json::from_str(&error_response(&serde_json::json!(3), msg)).unwrap();
+        assert_eq!(answer["error"]["message"], msg);
+        assert_eq!(answer["id"], 3);
+        let answer: serde_json::Value =
+            serde_json::from_str(&process_request(r#"{"id": "unterminated"#)).unwrap();
+        assert_eq!(answer["error"]["code"], -32700);
     }
 }
