@@ -62,6 +62,44 @@ pub fn ensure_running() -> crate::error::Result<()> {
     Ok(()) // may not be ready yet, serve will retry
 }
 
+/// Send one request to the actor, starting it if needed, and return its
+/// result. A CLI command that writes the db goes through here: the actor
+/// keeps the knowledge in an in-process cache and rewrites whole tables
+/// from it, so a direct write from another process would be lost.
+pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
+    ensure_running()?;
+    let sock = socket_path();
+    let mut stream = (0..20)
+        .find_map(|_| {
+            std::os::unix::net::UnixStream::connect(&sock)
+                .map_err(|_| std::thread::sleep(std::time::Duration::from_millis(100)))
+                .ok()
+        })
+        .ok_or_else(|| {
+            crate::error::KodexError::Other(format!(
+                "cannot connect to the kodex actor at {}",
+                sock.display()
+            ))
+        })?;
+    let request =
+        serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
+    writeln!(stream, "{request}")?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line)?;
+    let response: serde_json::Value = serde_json::from_str(&line)?;
+    let failure = response
+        .get("error")
+        .or_else(|| response.get("result").and_then(|r| r.get("error")));
+    if let Some(e) = failure {
+        let msg = e.get("message").unwrap_or(e);
+        return Err(crate::error::KodexError::Other(format!("actor: {msg}")));
+    }
+    response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| crate::error::KodexError::Other("actor: response has no result".into()))
+}
+
 /// Run the actor (foreground, called by `kodex actor` command).
 pub fn run_actor() {
     let sock_path = socket_path();
@@ -1691,6 +1729,11 @@ fn process_request(input: &str) -> String {
                 crate::reasoning::propagate_confidence(&data.knowledge, &data.links, &uuids, depth);
             serde_json::json!(result)
         }
+        // `kodex import` is sent here so the actor stays the only db writer.
+        "import_memories" => match crate::import::import_claude_memories(&db_path) {
+            Ok(report) => serde_json::json!(report),
+            Err(e) => return error_response(&id, &e.to_string()),
+        },
         _ => serde_json::json!({"error": format!("Unknown method: {method}")}),
     };
 

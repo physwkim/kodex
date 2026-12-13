@@ -276,7 +276,13 @@ fn main() {
                 eprintln!("No kodex.db found. Run `kodex run` first.");
                 return;
             }
-            match kodex::import::import_claude_memories(&db) {
+            let report =
+                kodex::actor::call("import_memories", serde_json::json!({})).and_then(|r| {
+                    Ok(serde_json::from_value::<kodex::storage::MemorySyncReport>(
+                        r,
+                    )?)
+                });
+            match report {
                 Ok(r) => println!(
                     "Claude memories: {} added, {} updated, {} removed, {} unchanged",
                     r.added, r.updated, r.removed, r.unchanged
