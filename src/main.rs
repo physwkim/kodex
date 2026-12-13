@@ -287,10 +287,11 @@ fn main() {
                     return;
                 }
             }
+            // A failed import exits non-zero: the import hook reports it so.
             let db = kodex::registry::global_db();
             if !db.exists() {
                 eprintln!("No kodex.db found. Run `kodex run` first.");
-                return;
+                std::process::exit(1);
             }
             let report =
                 kodex::actor::call("import_memories", serde_json::json!({})).and_then(|r| {
@@ -304,7 +305,10 @@ fn main() {
                     "Claude memories: {} added, {} updated, {} removed, {} unchanged",
                     r.added, r.updated, r.removed, r.unchanged
                 ),
-                Err(e) => eprintln!("Import error: {e}"),
+                Err(e) => {
+                    eprintln!("Import error: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         Some(Commands::Export) => {

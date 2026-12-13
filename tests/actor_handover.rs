@@ -302,6 +302,17 @@ fn cli_call_does_not_resend_a_request_the_actor_may_have_applied() {
         stderr.contains("may or may not have been applied"),
         "{stderr}"
     );
+    assert!(!out.status.success(), "a failed import exited 0");
+}
+
+#[test]
+fn import_without_a_db_exits_non_zero() {
+    let sb = Sandbox::new();
+    std::fs::remove_file(sb.home.path().join(".kodex/kodex.db")).unwrap();
+    let out = sb.import();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("No kodex.db found"), "{stderr}");
+    assert!(!out.status.success(), "a failed import exited 0");
 }
 
 #[test]
