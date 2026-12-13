@@ -307,6 +307,13 @@ pub fn run_actor() {
     }
 }
 
+/// Count a fetch of these entries without holding up the response: the
+/// update waits for the write lock, which a graph write holds for seconds.
+fn record_fetches(db_path: &std::path::Path, uuids: Vec<String>) {
+    let db_path = db_path.to_path_buf();
+    std::thread::spawn(move || crate::storage::bump_fetch_counters(&db_path, &uuids));
+}
+
 /// Handle a single client connection (one JSON-RPC request per line).
 fn handle_connection(stream: std::os::unix::net::UnixStream, requests: &Requests) {
     let reader_stream = match stream.try_clone() {
@@ -1070,7 +1077,7 @@ fn process_request(input: &str) -> String {
 
             let (analysis, results) = crate::learn::recall_for_diff(&db_path, diff_text, max_items);
             let uuids: Vec<String> = results.iter().map(|r| r.knowledge.uuid.clone()).collect();
-            let _ = crate::storage::bump_fetch_counters(&db_path, &uuids);
+            record_fetches(&db_path, uuids);
             let knowledge: Vec<serde_json::Value> = results
                 .iter()
                 .map(|r| {
@@ -1325,7 +1332,7 @@ fn process_request(input: &str) -> String {
             let type_filter = params.get("type").and_then(|v| v.as_str());
             let results = crate::learn::query_knowledge(&db_path, query, type_filter);
             let uuids: Vec<String> = results.iter().map(|k| k.uuid.clone()).collect();
-            let _ = crate::storage::bump_fetch_counters(&db_path, &uuids);
+            record_fetches(&db_path, uuids);
             let items: Vec<serde_json::Value> = results
                 .iter()
                 .map(|k| {
@@ -1417,7 +1424,7 @@ fn process_request(input: &str) -> String {
                 type_filter,
             );
             let uuids: Vec<String> = results.iter().map(|r| r.knowledge.uuid.clone()).collect();
-            let _ = crate::storage::bump_fetch_counters(&db_path, &uuids);
+            record_fetches(&db_path, uuids);
             let items: Vec<serde_json::Value> = results
                 .iter()
                 .map(|r| {
@@ -1817,7 +1824,7 @@ fn process_request(input: &str) -> String {
                 .unwrap_or(supplied);
             let (analysis, results) = crate::learn::recall_for_diff(&db_path, diff_text, max);
             let uuids: Vec<String> = results.iter().map(|r| r.knowledge.uuid.clone()).collect();
-            let _ = crate::storage::bump_fetch_counters(&db_path, &uuids);
+            record_fetches(&db_path, uuids);
             // Synthesize matched_by signals so the caller can tell why each entry surfaced.
             let enriched: Vec<serde_json::Value> = results
                 .iter()

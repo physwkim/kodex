@@ -180,13 +180,25 @@ impl Serve {
 
     /// Call an actor method as an MCP tool and return the reply.
     fn call(&mut self, id: u64) -> serde_json::Value {
+        self.tool(
+            id,
+            "graph_stats",
+            serde_json::json!({}),
+            Duration::from_secs(10),
+        )
+    }
+
+    fn tool(
+        &mut self,
+        id: u64,
+        name: &str,
+        arguments: serde_json::Value,
+        limit: Duration,
+    ) -> serde_json::Value {
         let req = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": "graph_stats", "arguments": {}}});
+            "params": {"name": name, "arguments": arguments}});
         writeln!(self.stdin, "{req}").unwrap();
-        let line = self
-            .lines
-            .recv_timeout(Duration::from_secs(10))
-            .expect("serve answered");
+        let line = self.lines.recv_timeout(limit).expect("serve answered");
         serde_json::from_str(&line).unwrap()
     }
 }
@@ -404,4 +416,36 @@ fn serve_answers_what_it_forwarded_before_stdin_closed() {
         serde_json::from_str(stdout.lines().next().unwrap_or("null")).unwrap();
     assert_answered(&reply, 1);
     sb.actor_pid();
+}
+
+#[test]
+fn recall_answers_while_a_write_holds_the_lock_and_still_counts_the_fetch() {
+    let sb = Sandbox::new();
+    let mut serve = Serve::start(&sb);
+    let args = serde_json::json!({"title": "lockwait probe", "description": "probe entry"});
+    serve.tool(1, "learn", args, Duration::from_secs(10));
+    let db = sb.home.path().join(".kodex/kodex.db");
+    let fetches = || -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT fetch_count FROM knowledge WHERE title = 'lockwait probe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let mut writer = rusqlite::Connection::open(&db).unwrap();
+    let lock = writer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let args = serde_json::json!({"query": "lockwait"});
+    let reply = serve.tool(2, "recall", args, Duration::from_secs(3));
+    assert!(reply.to_string().contains("lockwait probe"), "{reply}");
+    drop(lock);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fetches() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fetches(), 1);
 }
