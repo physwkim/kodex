@@ -80,33 +80,32 @@ pub fn ensure_running() -> crate::error::Result<()> {
     // Reap it when it exits, or a long-lived `kodex serve` keeps a zombie.
     std::thread::spawn(move || child.wait());
 
-    // Wait briefly for socket to appear
-    for _ in 0..20 {
+    // Wait for it to listen.
+    for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(50));
-        if socket_path().exists() {
+        if is_running() {
             return Ok(());
         }
     }
 
-    Ok(()) // may not be ready yet, serve will retry
+    Ok(()) // may not be ready yet; `connect` checks again
 }
 
 /// Connect to the actor, starting one if none is listening.
 pub fn connect() -> crate::error::Result<std::os::unix::net::UnixStream> {
-    ensure_running()?;
     let sock = socket_path();
-    (0..20)
-        .find_map(|_| {
-            std::os::unix::net::UnixStream::connect(&sock)
-                .map_err(|_| std::thread::sleep(std::time::Duration::from_millis(100)))
-                .ok()
-        })
-        .ok_or_else(|| {
-            crate::error::KodexError::Other(format!(
-                "cannot connect to the kodex actor at {}",
-                sock.display()
-            ))
-        })
+    // Each attempt checks again: an actor that passed the check can stop
+    // listening before the connection is made, as an exiting one does.
+    for _ in 0..3 {
+        ensure_running()?;
+        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock) {
+            return Ok(stream);
+        }
+    }
+    Err(crate::error::KodexError::Other(format!(
+        "cannot connect to the kodex actor at {}",
+        sock.display()
+    )))
 }
 
 /// One request/response round trip on an actor connection; `None` if the
