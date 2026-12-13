@@ -211,10 +211,10 @@ This is a one-time setup that does three things:
 
 **2. Claude Code hooks** in `~/.claude/settings.json` (memory sync + session-start context):
 ```json
-{ "hooks": { "PostToolUse": [{ "matcher": "Write", "hooks": [{ "type": "command",
-  "command": "if echo \"$TOOL_INPUT\" | grep -q '.claude/memory'; then kodex import 2>/dev/null; fi" }] }] } }
+{ "hooks": { "PostToolUse": [{ "matcher": "Write|Edit", "hooks": [{ "type": "command",
+  "command": "kodex import --hook" }] }] } }
 ```
-Every time Claude saves a memory file, kodex imports it.
+Every time Claude writes or edits a memory file, kodex mirrors the memory directories. Re-running `kodex install claude` adds the hooks beside any you already have and replaces an older kodex hook.
 
 **3. Global git hook** in `~/.kodex/git-hooks/` via `git config --global core.hooksPath`. On every commit, the hook runs `kodex auto-update`, which:
 - Re-extracts the graph + ingests new knowledge **if the cwd is a registered kodex project** (added via `kodex run <path>`).
@@ -368,7 +368,9 @@ kodex export          # kodex.db → ~/.claude/memory/kodex_*.md
 ```
 
 **Auto-sync** (installed by `kodex install claude`):
-- PostToolUse hook triggers `kodex import` whenever Claude writes to `~/.claude/memory/`
+- PostToolUse hook runs `kodex import --hook`, which reads the hook payload and imports only when the written file is in a memory directory
+- Import mirrors the files: one entry per file (tagged `memory-file:<path>`), updated in place when the file changes and removed when it is deleted, so repeated imports add nothing
+- Import runs inside the actor, the single writer of `kodex.db`
 - Imported memories tagged `imported`/`claude-memory` to prevent circular sync
 - Export skips already-imported entries
 

@@ -81,6 +81,29 @@ fn import_memories_from(
     crate::storage::sync_imported_memories(db_path, &memories, &unreadable)
 }
 
+/// Whether a Claude Code PostToolUse payload (the JSON a hook reads on stdin)
+/// wrote a `.md` file in a memory directory. `MEMORY.md` counts: it is edited
+/// when a memory is removed, and the import then prunes that entry.
+pub fn hook_wrote_memory(payload: &str, claude_dir: &Path) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let Some(path) = v.pointer("/tool_input/file_path").and_then(|p| p.as_str()) else {
+        return false;
+    };
+    let path = Path::new(path);
+    let Ok(rel) = path.strip_prefix(claude_dir) else {
+        return false;
+    };
+    let parts: Vec<_> = rel.components().map(|c| c.as_os_str()).collect();
+    let in_memory_dir = match parts.as_slice() {
+        [dir, _] => *dir == "memory",
+        [projects, _, dir, _] => *projects == "projects" && *dir == "memory",
+        _ => false,
+    };
+    in_memory_dir && path.extension().is_some_and(|e| e == "md")
+}
+
 /// Find all memory .md files under ~/.claude/, with optional project hint.
 fn find_memory_files(claude_dir: &Path) -> Vec<(PathBuf, Option<String>)> {
     let mut files = Vec::new();
@@ -386,6 +409,47 @@ mod tests {
         write_memory(&f, "a,b.md", "comma fact", "body");
         assert_eq!(import(&f), report(1, 0, 0, 0));
         assert_eq!(import(&f), report(0, 0, 0, 1));
+    }
+
+    fn payload(path: &str) -> String {
+        serde_json::json!({"tool_name": "Write", "tool_input": {"file_path": path}}).to_string()
+    }
+
+    #[test]
+    fn hook_fires_for_project_and_global_memory_files() {
+        let claude = Path::new("/h/.claude");
+        assert!(hook_wrote_memory(
+            &payload("/h/.claude/projects/-h-work/memory/fact.md"),
+            claude
+        ));
+        assert!(hook_wrote_memory(
+            &payload("/h/.claude/memory/fact.md"),
+            claude
+        ));
+        assert!(hook_wrote_memory(
+            &payload("/h/.claude/projects/-h-work/memory/MEMORY.md"),
+            claude
+        ));
+    }
+
+    #[test]
+    fn hook_ignores_other_writes() {
+        let claude = Path::new("/h/.claude");
+        assert!(!hook_wrote_memory(
+            &payload("/h/work/memory/fact.md"),
+            claude
+        ));
+        assert!(!hook_wrote_memory(&payload("/h/.claude/CLAUDE.md"), claude));
+        assert!(!hook_wrote_memory(
+            &payload("/h/.claude/projects/-h-work/memory/notes.txt"),
+            claude
+        ));
+        assert!(!hook_wrote_memory(
+            &payload("/h/.claude/projects/-h-work/memory/sub/fact.md"),
+            claude
+        ));
+        assert!(!hook_wrote_memory(r#"{"tool_input":{}}"#, claude));
+        assert!(!hook_wrote_memory("not json", claude));
     }
 
     #[test]

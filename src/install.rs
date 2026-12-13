@@ -458,54 +458,45 @@ fn install_mcp_claude(target_dir: &Path) -> String {
         obj.remove("mcpServers");
     }
 
-    let kodex_bin_clone = kodex_bin.clone();
     let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
-    let mut wrote_post = false;
-    let mut wrote_start = false;
+    let mut parts = Vec::new();
     if let Some(hooks_obj) = hooks.as_object_mut() {
-        if !hooks_obj.contains_key("PostToolUse") {
-            hooks_obj.insert(
-                "PostToolUse".to_string(),
-                serde_json::json!([{
-                    "matcher": "Write",
+        let wanted = [
+            (
+                "PostToolUse",
+                "kodex import",
+                serde_json::json!({
+                    "matcher": "Write|Edit",
                     "hooks": [{
                         "type": "command",
-                        "command": format!(
-                            "if echo \"$TOOL_INPUT\" | grep -q '.claude/memory'; then {} import 2>/dev/null; fi",
-                            kodex_bin_clone
-                        )
+                        "command": format!("{kodex_bin} import --hook")
                     }]
-                }]),
-            );
-            wrote_post = true;
-        }
-        if !hooks_obj.contains_key("SessionStart") {
-            // Inject knowledge context as `additionalContext` on every session start.
-            // `inline_top_k=3` includes full bodies for the 3 highest-priority entries
-            // so Claude doesn't need a follow-up `recall` to actually use them.
-            hooks_obj.insert(
-                "SessionStart".to_string(),
-                serde_json::json!([{
+                }),
+            ),
+            (
+                // Inject knowledge context as `additionalContext` on every session start.
+                // `inline_top_k=3` includes full bodies for the 3 highest-priority entries
+                // so Claude doesn't need a follow-up `recall` to actually use them.
+                "SessionStart",
+                "kodex context",
+                serde_json::json!({
                     "hooks": [{
                         "type": "command",
-                        "command": format!("{} context --inline-top-k 3 2>/dev/null", kodex_bin_clone)
+                        "command": format!("{kodex_bin} context --inline-top-k 3 2>/dev/null")
                     }]
-                }]),
-            );
-            wrote_start = true;
+                }),
+            ),
+        ];
+        for (event, marker, group) in wanted {
+            if upsert_hook_group(hooks_obj, event, marker, group) {
+                parts.push(event);
+            }
         }
     }
-    if wrote_post || wrote_start {
+    if !parts.is_empty() {
         match serde_json::to_string_pretty(&settings) {
             Ok(json) => match std::fs::write(&settings_path, &json) {
                 Ok(()) => {
-                    let mut parts = Vec::new();
-                    if wrote_post {
-                        parts.push("PostToolUse");
-                    }
-                    if wrote_start {
-                        parts.push("SessionStart");
-                    }
                     results.push(format!(
                         "Hook: registered {} in {}",
                         parts.join(" + "),
@@ -526,6 +517,47 @@ fn install_mcp_claude(target_dir: &Path) -> String {
     }
 
     results.join("\n")
+}
+
+/// Put kodex's hook group for `event` in place beside other tools' hooks.
+/// A hook whose command contains `marker` is kodex's; an older kodex may have
+/// written a different command, so those are replaced, not kept. Returns
+/// whether anything changed.
+fn upsert_hook_group(
+    hooks: &mut serde_json::Map<String, serde_json::Value>,
+    event: &str,
+    marker: &str,
+    group: serde_json::Value,
+) -> bool {
+    let groups = hooks.entry(event).or_insert_with(|| serde_json::json!([]));
+    // Not an array: not a shape Claude Code reads, and not ours to rewrite.
+    let Some(groups) = groups.as_array_mut() else {
+        return false;
+    };
+    let is_ours = |h: &serde_json::Value| {
+        h.get("command")
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| c.contains(marker))
+    };
+    let has_ours = |g: &serde_json::Value| {
+        g.get("hooks")
+            .and_then(|hs| hs.as_array())
+            .is_some_and(|hs| hs.iter().any(is_ours))
+    };
+    if groups.iter().filter(|g| has_ours(g)).eq([&group]) {
+        return false;
+    }
+    // Drop kodex's hooks, and a group only when they were all it held.
+    groups.retain_mut(|g| {
+        let Some(hs) = g.get_mut("hooks").and_then(|hs| hs.as_array_mut()) else {
+            return true;
+        };
+        let before = hs.len();
+        hs.retain(|h| !is_ours(h));
+        hs.len() == before || !hs.is_empty()
+    });
+    groups.push(group);
+    true
 }
 
 fn uninstall_mcp_claude(target_dir: &Path) -> String {
@@ -809,6 +841,63 @@ mod tests {
             second.contains("already registered"),
             "second install should be a no-op for hooks: {second}"
         );
+    }
+
+    fn write_settings(dir: &Path, settings: serde_json::Value) -> std::path::PathBuf {
+        let path = dir.join(".claude/settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, settings.to_string()).unwrap();
+        path
+    }
+
+    fn commands(settings: &serde_json::Value, event: &str) -> Vec<String> {
+        settings["hooks"][event]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().unwrap().iter())
+            .map(|h| h["command"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_install_adds_hooks_beside_other_tools_hooks() {
+        let dir = TempDir::new().unwrap();
+        let path = write_settings(
+            dir.path(),
+            serde_json::json!({"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "other-start"}]}],
+                "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "other-post"}]}]
+            }}),
+        );
+        install_mcp_claude(dir.path());
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let start = commands(&settings, "SessionStart");
+        let post = commands(&settings, "PostToolUse");
+        assert_eq!(start[0], "other-start");
+        assert!(start[1].contains("context"), "{start:?}");
+        assert_eq!(post[0], "other-post");
+        assert!(post[1].ends_with("import --hook"), "{post:?}");
+    }
+
+    #[test]
+    fn test_install_replaces_old_import_hook() {
+        let dir = TempDir::new().unwrap();
+        let old = "if echo \"$TOOL_INPUT\" | grep -q '.claude/memory'; then /x/kodex import 2>/dev/null; fi";
+        let path = write_settings(
+            dir.path(),
+            serde_json::json!({"hooks": {"PostToolUse": [
+                {"matcher": "Write", "hooks": [{"type": "command", "command": old}]}
+            ]}}),
+        );
+        install_mcp_claude(dir.path());
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let post = commands(&settings, "PostToolUse");
+        assert_eq!(post.len(), 1, "{post:?}");
+        assert!(post[0].ends_with("import --hook"), "{post:?}");
+        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "Write|Edit");
     }
 
     #[test]

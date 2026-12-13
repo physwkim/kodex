@@ -131,7 +131,12 @@ enum Commands {
         below: Option<f64>,
     },
     /// Import Claude Code memories into kodex
-    Import,
+    Import {
+        /// Read a Claude Code PostToolUse hook payload on stdin; import, quietly,
+        /// only when the tool wrote under a memory directory
+        #[arg(long)]
+        hook: bool,
+    },
     /// Export kodex knowledge to Claude Code memories
     Export,
     /// Ingest knowledge from git commits and README
@@ -270,7 +275,15 @@ fn main() {
                 Err(e) => eprintln!("Error: {e}"),
             }
         }
-        Some(Commands::Import) => {
+        Some(Commands::Import { hook }) => {
+            if hook {
+                let mut payload = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut payload);
+                let claude_dir = dirs::home_dir().unwrap_or_default().join(".claude");
+                if !kodex::import::hook_wrote_memory(&payload, &claude_dir) {
+                    return;
+                }
+            }
             let db = kodex::registry::global_db();
             if !db.exists() {
                 eprintln!("No kodex.db found. Run `kodex run` first.");
@@ -283,6 +296,7 @@ fn main() {
                     )?)
                 });
             match report {
+                Ok(_) if hook => {}
                 Ok(r) => println!(
                     "Claude memories: {} added, {} updated, {} removed, {} unchanged",
                     r.added, r.updated, r.removed, r.unchanged
