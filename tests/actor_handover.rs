@@ -517,3 +517,20 @@ fn exe_replaced_with_its_mtime_kept_gets_a_fresh_actor() {
     assert_imported(&sb.import());
     assert_ne!(sb.actor_pid(), old);
 }
+
+#[test]
+fn second_actor_leaves_the_running_one_in_place() {
+    let sb = Sandbox::new();
+    assert_imported(&sb.import());
+    let first = sb.actor_pid();
+    // What a client does when a slow-starting actor has not listened yet.
+    let mut second = sb.kodex(&["actor"]).stdin(Stdio::null()).spawn().unwrap();
+    sb.pids.borrow_mut().push(second.id());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while second.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(second.try_wait().unwrap().is_some(), "second actor stayed");
+    assert_imported(&sb.import());
+    assert_eq!(sb.actor_pid(), first);
+}

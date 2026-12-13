@@ -19,6 +19,11 @@ fn pid_path() -> PathBuf {
     crate::registry::kodex_home().join("kodex.pid")
 }
 
+/// Held by the one actor that may bind, or remove, the socket path.
+fn lock_path() -> PathBuf {
+    crate::registry::kodex_home().join("kodex.lock")
+}
+
 /// The build an actor serves, which `call` requires to match its own.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -153,9 +158,12 @@ const HANDOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// this build; one that stays, such as another install's, is used as is.
 /// A request an exiting actor leaves unanswered goes to the next one.
 pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
-    let deadline = std::time::Instant::now() + HANDOVER_TIMEOUT;
+    let mut deadline = None;
     loop {
         let stream = connect()?;
+        // From the first connection: starting the actor is not handover time.
+        let deadline =
+            *deadline.get_or_insert_with(|| std::time::Instant::now() + HANDOVER_TIMEOUT);
         let handshake = round_trip(&stream, "version", serde_json::json!({}));
         let answered = !matches!(handshake, Ok(None));
         let same_build = handshake
@@ -227,8 +235,27 @@ fn exe_identity() -> Option<(u64, u64, std::time::SystemTime)> {
 /// Run the actor (foreground, called by `kodex actor` command).
 pub fn run_actor() {
     let sock_path = socket_path();
-    let _ = std::fs::remove_file(&sock_path); // clean stale socket
     let _ = std::fs::create_dir_all(crate::registry::kodex_home());
+    // A second actor (a client spawned one while the first was still
+    // starting) exits, rather than unlink the socket the first is bound to.
+    let Ok(lock) = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path())
+    else {
+        eprintln!("actor: cannot open {}", lock_path().display());
+        return;
+    };
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return,
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!("actor: cannot lock {}: {e}", lock_path().display());
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(&sock_path); // clean stale socket
 
     let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
         Ok(l) => l,
@@ -294,9 +321,11 @@ pub fn run_actor() {
     }
 
     // Stop listening first, so clients start the successor while the
-    // requests already taken are answered here. The socket file is left for
-    // the successor to replace: by now it may be the successor's, and
-    // removing it would strand that actor.
+    // requests already taken are answered here; the lock goes before, so a
+    // successor never finds it held. The socket file is left for the
+    // successor to replace: by now it may be the successor's, and removing
+    // it would strand that actor.
+    drop(lock);
     drop(listener);
     requests.drain();
     // A successor may have written its pid since; at worst it goes missing.
