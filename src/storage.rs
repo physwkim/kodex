@@ -395,6 +395,164 @@ pub fn append_knowledge_with_uuid(
     Ok(k_uuid)
 }
 
+/// One Claude Code memory file, as `kodex import` mirrors it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedMemory {
+    /// Path relative to `~/.claude`: the entry's identity across imports.
+    pub source: String,
+    pub title: String,
+    pub knowledge_type: String,
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemorySyncReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+}
+
+const MEMORY_TAG: &str = "claude-memory";
+const MEMORY_FILE_TAG_PREFIX: &str = "memory-file:";
+
+fn memory_file_tag(source: &str) -> String {
+    // Tags are stored comma-joined; a comma in a path must not split the tag.
+    let escaped = source.replace('%', "%25").replace(',', "%2C");
+    format!("{MEMORY_FILE_TAG_PREFIX}{escaped}")
+}
+
+/// Mirror memory files into knowledge, one entry per file keyed by its
+/// `memory-file:` tag: a changed file updates its entry in place (uuid and
+/// links kept), a new file adds one, and an imported entry whose file is gone
+/// is removed, so a second run with the same files changes nothing.
+/// `unreadable` names files that exist but could not be read; their entries
+/// stay. Entries imported before the tag existed are adopted by title.
+pub fn sync_imported_memories(
+    db_path: &Path,
+    memories: &[ImportedMemory],
+    unreadable: &[String],
+) -> crate::error::Result<MemorySyncReport> {
+    let mut data = load(db_path)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut report = MemorySyncReport::default();
+
+    let mut by_file: HashMap<String, usize> = HashMap::new();
+    let mut legacy: HashMap<String, std::collections::VecDeque<usize>> = HashMap::new();
+    for (i, k) in data.knowledge.iter().enumerate() {
+        if !k.tags.iter().any(|t| t == MEMORY_TAG) {
+            continue;
+        }
+        match k
+            .tags
+            .iter()
+            .find(|t| t.starts_with(MEMORY_FILE_TAG_PREFIX))
+        {
+            Some(t) => {
+                by_file.insert(t.clone(), i);
+            }
+            None => legacy.entry(k.title.clone()).or_default().push_back(i),
+        }
+    }
+
+    let mut keep = vec![false; data.knowledge.len()];
+    for source in unreadable {
+        if let Some(&i) = by_file.get(&memory_file_tag(source)) {
+            keep[i] = true;
+        }
+    }
+
+    let mut to_add = Vec::new();
+    for m in memories {
+        let file_tag = memory_file_tag(&m.source);
+        let mut tags = m.tags.clone();
+        tags.push(file_tag.clone());
+        let existing = by_file
+            .get(&file_tag)
+            .copied()
+            .or_else(|| legacy.get_mut(&m.title).and_then(|v| v.pop_front()));
+        let Some(i) = existing else {
+            to_add.push((m, tags));
+            continue;
+        };
+        keep[i] = true;
+        let k = &mut data.knowledge[i];
+        if k.title == m.title
+            && k.knowledge_type == m.knowledge_type
+            && k.description == m.description
+            && k.tags == tags
+        {
+            report.unchanged += 1;
+        } else {
+            k.title = m.title.clone();
+            k.knowledge_type = m.knowledge_type.clone();
+            k.description = m.description.clone();
+            k.tags = tags;
+            k.updated_at = now;
+            report.updated += 1;
+        }
+    }
+
+    // Remove before adding so new entries do not auto-link to stale ones.
+    let removed: std::collections::HashSet<String> = data
+        .knowledge
+        .iter()
+        .zip(&keep)
+        .filter(|(k, kept)| !**kept && k.tags.iter().any(|t| t == MEMORY_TAG))
+        .map(|(k, _)| k.uuid.clone())
+        .collect();
+    if !removed.is_empty() {
+        data.knowledge.retain(|k| !removed.contains(&k.uuid));
+        data.links.retain(|l| {
+            !removed.contains(&l.knowledge_uuid)
+                && !(l.is_knowledge_link() && removed.contains(&l.node_uuid))
+        });
+        data.review_queue
+            .retain(|r| !removed.contains(&r.knowledge_uuid));
+        report.removed = removed.len();
+    }
+
+    for (m, tags) in to_add {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        data.knowledge.push(KnowledgeEntry {
+            uuid: uuid.clone(),
+            title: m.title.clone(),
+            knowledge_type: m.knowledge_type.clone(),
+            description: m.description.clone(),
+            confidence: 0.7,
+            observations: 1,
+            tags: tags.clone(),
+            status: "active".to_string(),
+            source: "imported".to_string(),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        });
+        let node_links = auto_link_knowledge(&data, &uuid, &m.title, &m.description, now);
+        data.links.extend(node_links);
+        let kk_links = auto_link_knowledge_to_knowledge(
+            &data,
+            &uuid,
+            &m.title,
+            &m.description,
+            &m.knowledge_type,
+            &tags,
+            now,
+        );
+        data.links.extend(kk_links);
+        report.added += 1;
+    }
+
+    if report.added + report.updated + report.removed > 0 {
+        save_knowledge_only(db_path, &data)?;
+    }
+    Ok(report)
+}
+
 #[allow(clippy::type_complexity)]
 pub fn load_knowledge_entries(
     db_path: &Path,

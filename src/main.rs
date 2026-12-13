@@ -277,8 +277,10 @@ fn main() {
                 return;
             }
             match kodex::import::import_claude_memories(&db) {
-                Ok(0) => println!("No memories found to import."),
-                Ok(n) => println!("Imported {n} memories from ~/.claude/"),
+                Ok(r) => println!(
+                    "Claude memories: {} added, {} updated, {} removed, {} unchanged",
+                    r.added, r.updated, r.removed, r.unchanged
+                ),
                 Err(e) => eprintln!("Import error: {e}"),
             }
         }

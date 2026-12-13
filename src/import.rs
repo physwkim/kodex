@@ -2,24 +2,41 @@
 
 use std::path::{Path, PathBuf};
 
-/// Import all Claude memory files into kodex knowledge base.
-/// Returns count of imported entries.
-pub fn import_claude_memories(db_path: &Path) -> crate::error::Result<usize> {
+/// Mirror all Claude memory files into the kodex knowledge base (see
+/// [`crate::storage::sync_imported_memories`]).
+pub fn import_claude_memories(
+    db_path: &Path,
+) -> crate::error::Result<crate::storage::MemorySyncReport> {
     let claude_dir = dirs::home_dir().unwrap_or_default().join(".claude");
+    import_memories_from(&claude_dir, db_path)
+}
 
+fn import_memories_from(
+    claude_dir: &Path,
+    db_path: &Path,
+) -> crate::error::Result<crate::storage::MemorySyncReport> {
     if !claude_dir.is_dir() {
-        return Ok(0);
+        return Ok(Default::default());
     }
 
-    let mut count = 0;
+    let mut memories = Vec::new();
+    let mut unreadable = Vec::new();
 
     // Find all memory .md files (skip MEMORY.md index files)
-    let memory_files = find_memory_files(&claude_dir);
+    let memory_files = find_memory_files(claude_dir);
 
     for (file_path, project_hint) in &memory_files {
+        let source = file_path
+            .strip_prefix(claude_dir)
+            .unwrap_or(file_path)
+            .to_string_lossy()
+            .into_owned();
         let content = match std::fs::read_to_string(file_path) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(_) => {
+                unreadable.push(source);
+                continue;
+            }
         };
 
         let (frontmatter, body) = parse_frontmatter_and_body(&content);
@@ -52,21 +69,16 @@ pub fn import_claude_memories(db_path: &Path) -> crate::error::Result<usize> {
             tags.push(format!("project:{project}"));
         }
 
-        crate::storage::append_knowledge(
-            db_path,
-            &title,
-            knowledge_type,
-            &body,
-            0.7, // imported memories start at moderate confidence
-            1,
-            &[], // no node links for imported memories
-            &tags,
-        )?;
-
-        count += 1;
+        memories.push(crate::storage::ImportedMemory {
+            source,
+            title,
+            knowledge_type: knowledge_type.to_string(),
+            description: body,
+            tags,
+        });
     }
 
-    Ok(count)
+    crate::storage::sync_imported_memories(db_path, &memories, &unreadable)
 }
 
 /// Find all memory .md files under ~/.claude/, with optional project hint.
@@ -240,4 +252,161 @@ fn update_memory_index(memory_dir: &Path) -> crate::error::Result<()> {
 
     std::fs::write(index_path, content)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{load_knowledge_only, save, MemorySyncReport};
+    use crate::types::{KnowledgeEntry, KodexData};
+    use tempfile::TempDir;
+
+    struct Fixture {
+        _dir: TempDir,
+        claude: PathBuf,
+        db: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = TempDir::new().unwrap();
+        let claude = dir.path().join(".claude");
+        std::fs::create_dir_all(claude.join("projects/-p/memory")).unwrap();
+        let db = dir.path().join("kodex.db");
+        save(&db, &KodexData::default()).unwrap();
+        Fixture {
+            _dir: dir,
+            claude,
+            db,
+        }
+    }
+
+    fn write_memory(f: &Fixture, file: &str, description: &str, body: &str) {
+        let md =
+            format!("---\nname: n\ndescription: {description}\ntype: project\n---\n\n{body}\n");
+        std::fs::write(f.claude.join("projects/-p/memory").join(file), md).unwrap();
+    }
+
+    fn import(f: &Fixture) -> MemorySyncReport {
+        import_memories_from(&f.claude, &f.db).unwrap()
+    }
+
+    fn entries(f: &Fixture) -> Vec<KnowledgeEntry> {
+        load_knowledge_only(&f.db).unwrap().knowledge
+    }
+
+    fn report(added: usize, updated: usize, removed: usize, unchanged: usize) -> MemorySyncReport {
+        MemorySyncReport {
+            added,
+            updated,
+            removed,
+            unchanged,
+        }
+    }
+
+    #[test]
+    fn second_import_of_same_files_changes_nothing() {
+        let f = fixture();
+        write_memory(&f, "a.md", "alpha fact", "body a");
+        write_memory(&f, "b.md", "beta fact", "body b");
+        assert_eq!(import(&f), report(2, 0, 0, 0));
+        assert_eq!(import(&f), report(0, 0, 0, 2));
+        assert_eq!(entries(&f).len(), 2);
+    }
+
+    #[test]
+    fn edited_file_updates_its_entry_in_place() {
+        let f = fixture();
+        write_memory(&f, "a.md", "alpha fact", "old body");
+        import(&f);
+        let uuid = entries(&f)[0].uuid.clone();
+        write_memory(&f, "a.md", "alpha fact, revised", "new body");
+        assert_eq!(import(&f), report(0, 1, 0, 0));
+        let after = entries(&f);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].uuid, uuid);
+        assert_eq!(after[0].title, "alpha fact, revised");
+        assert_eq!(after[0].description, "new body");
+    }
+
+    #[test]
+    fn deleted_file_removes_its_entry_and_links() {
+        let f = fixture();
+        write_memory(&f, "a.md", "alpha fact", "body a");
+        write_memory(&f, "b.md", "beta fact", "body b");
+        import(&f);
+        let gone = entries(&f)
+            .into_iter()
+            .find(|k| k.title == "beta fact")
+            .unwrap()
+            .uuid;
+        std::fs::remove_file(f.claude.join("projects/-p/memory/b.md")).unwrap();
+        assert_eq!(import(&f), report(0, 0, 1, 1));
+        let data = load_knowledge_only(&f.db).unwrap();
+        assert_eq!(data.knowledge.len(), 1);
+        assert!(!data
+            .links
+            .iter()
+            .any(|l| l.knowledge_uuid == gone || l.node_uuid == gone));
+    }
+
+    #[test]
+    fn entry_imported_without_file_tag_is_adopted_by_title() {
+        let f = fixture();
+        write_memory(&f, "a.md", "alpha fact", "body a");
+        let legacy = KnowledgeEntry {
+            uuid: "legacy-1".into(),
+            title: "alpha fact".into(),
+            knowledge_type: "context".into(),
+            description: "body a".into(),
+            tags: vec!["imported".into(), "claude-memory".into()],
+            status: "active".into(),
+            ..Default::default()
+        };
+        let duplicate = KnowledgeEntry {
+            uuid: "legacy-2".into(),
+            ..legacy.clone()
+        };
+        save(
+            &f.db,
+            &KodexData {
+                knowledge: vec![legacy, duplicate],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(import(&f), report(0, 1, 1, 0));
+        let after = entries(&f);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].uuid, "legacy-1");
+    }
+
+    #[test]
+    fn comma_in_file_name_survives_the_tag_round_trip() {
+        let f = fixture();
+        write_memory(&f, "a,b.md", "comma fact", "body");
+        assert_eq!(import(&f), report(1, 0, 0, 0));
+        assert_eq!(import(&f), report(0, 0, 0, 1));
+    }
+
+    #[test]
+    fn entry_not_managed_by_import_is_left_alone() {
+        let f = fixture();
+        let learned = KnowledgeEntry {
+            uuid: "learned-1".into(),
+            title: "learned by an agent".into(),
+            knowledge_type: "pattern".into(),
+            status: "active".into(),
+            ..Default::default()
+        };
+        save(
+            &f.db,
+            &KodexData {
+                knowledge: vec![learned],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(import(&f), report(0, 0, 0, 0));
+        assert_eq!(entries(&f).len(), 1);
+    }
 }
