@@ -2708,3 +2708,66 @@ fn test_graph_write_caches_the_partition_it_stores() {
     assert_eq!(cached, stored);
     assert_ne!(stored["a1"], stored["b1"], "{stored:?}");
 }
+
+fn kodex_cli(home: &std::path::Path, cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_kodex"))
+        .args(args)
+        .env("HOME", home)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_run_finishes_its_steps_and_exits_non_zero_if_one_failed() {
+    let home = tempfile::TempDir::new().unwrap();
+    let proj = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        proj.path().join("main.rs"),
+        "fn main() { helper(); }\nfn helper() {}\n",
+    )
+    .unwrap();
+    let run = || kodex_cli(home.path(), proj.path(), &["run", ".", "--no-embed"]);
+    let out = run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The outputs cannot be written, but the merge before them still lands.
+    std::fs::remove_dir_all(proj.path().join("kodex-out")).unwrap();
+    std::fs::write(proj.path().join("kodex-out"), "").unwrap();
+    std::fs::remove_file(home.path().join(".kodex/kodex.db")).unwrap();
+    let out = run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("HTML"), "{stderr}");
+    assert!(home.path().join(".kodex/kodex.db").exists());
+}
+
+#[test]
+fn test_failed_commands_exit_non_zero() {
+    let home = tempfile::TempDir::new().unwrap();
+    let cwd = home.path();
+    let bad = home.path().join("bad.db");
+    std::fs::write(&bad, "not a database").unwrap();
+    let mut cases: Vec<Vec<&str>> = vec![
+        vec!["export"],
+        vec!["ingest", "."],
+        vec!["cluster-only", "."],
+        vec!["query", "helper", "--graph", bad.to_str().unwrap()],
+        vec!["workspace", "run"],
+    ];
+    if !cfg!(feature = "embeddings") {
+        cases.push(vec!["embed"]);
+    }
+    for args in cases {
+        let out = kodex_cli(home.path(), cwd, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} exited 0: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

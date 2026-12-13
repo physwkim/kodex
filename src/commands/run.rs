@@ -1,7 +1,10 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-pub fn run_pipeline(path: &Path, no_embed: bool) {
+/// Every step runs even after one fails; any failure fails the run.
+pub fn run_pipeline(path: &Path, no_embed: bool) -> super::Outcome {
+    use super::failed;
+    let mut outcome = Ok(());
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let project_name = canonical
         .file_name()
@@ -100,7 +103,7 @@ pub fn run_pipeline(path: &Path, no_embed: bool) {
                 println!("  {stale} knowledge entries marked for review (stale)");
             }
         }
-        Err(e) => eprintln!("  SQLite error: {e}"),
+        Err(e) => outcome = Err(failed(format!("  SQLite error: {e}"))),
     }
 
     // Chunk files for chunk-level semantic retrieval. Both code and prose
@@ -126,7 +129,7 @@ pub fn run_pipeline(path: &Path, no_embed: bool) {
                 Ok((written, pruned)) => {
                     println!("  chunked {written} segments ({pruned} pruned)");
                 }
-                Err(e) => eprintln!("  chunk: {e}"),
+                Err(e) => outcome = Err(failed(format!("  chunk: {e}"))),
             }
         }
     }
@@ -141,12 +144,12 @@ pub fn run_pipeline(path: &Path, no_embed: bool) {
         match super::embed::embed_nodes(&db_path, None, true) {
             Ok(0) => {}
             Ok(n) => println!("  embedded {n} nodes"),
-            Err(e) => eprintln!("  embed (nodes): {e}"),
+            Err(e) => outcome = Err(failed(format!("  embed (nodes): {e}"))),
         }
         match super::embed::embed_chunks(&db_path, true) {
             Ok(0) => {}
             Ok(n) => println!("  embedded {n} chunks"),
-            Err(e) => eprintln!("  embed (chunks): {e}"),
+            Err(e) => outcome = Err(failed(format!("  embed (chunks): {e}"))),
         }
     }
     #[cfg(not(feature = "embeddings"))]
@@ -156,13 +159,13 @@ pub fn run_pipeline(path: &Path, no_embed: bool) {
     match kodex::ingest_knowledge::ingest_project(&db_path, path, 50) {
         Ok(0) => {}
         Ok(n) => println!("  ingested {n} knowledge entries from git/README"),
-        Err(e) => eprintln!("  ingest: {e}"),
+        Err(e) => outcome = Err(failed(format!("  ingest: {e}"))),
     }
 
     // Register project
     match kodex::registry::register(path) {
         Ok(key) => println!("  registered as '{key}'"),
-        Err(e) => eprintln!("  registry: {e}"),
+        Err(e) => outcome = Err(failed(format!("  registry: {e}"))),
     }
 
     // Generate optional outputs in CWD
@@ -178,7 +181,7 @@ pub fn run_pipeline(path: &Path, no_embed: bool) {
         Some(&labels),
     ) {
         Ok(()) => println!("  exported graph.html"),
-        Err(e) => eprintln!("  HTML: {e}"),
+        Err(e) => outcome = Err(failed(format!("  HTML: {e}"))),
     }
 
     // JSON (networkx node-link) — consumed by the Obsidian plugin and any
@@ -186,7 +189,7 @@ pub fn run_pipeline(path: &Path, no_embed: bool) {
     // `kodex run` covers both presentations of the graph.
     match kodex::export::to_json(&graph, &communities, &out_dir.join("graph.json")) {
         Ok(()) => println!("  exported graph.json"),
-        Err(e) => eprintln!("  JSON: {e}"),
+        Err(e) => outcome = Err(failed(format!("  JSON: {e}"))),
     }
 
     // Report
@@ -207,14 +210,17 @@ pub fn run_pipeline(path: &Path, no_embed: bool) {
         &path.display().to_string(),
         Some(&questions),
     );
-    let _ = std::fs::write(out_dir.join("GRAPH_REPORT.md"), &report);
-    println!("  exported GRAPH_REPORT.md");
+    match std::fs::write(out_dir.join("GRAPH_REPORT.md"), &report) {
+        Ok(()) => println!("  exported GRAPH_REPORT.md"),
+        Err(e) => outcome = Err(failed(format!("  GRAPH_REPORT.md: {e}"))),
+    }
 
     println!(
         "  done! Knowledge: {} | View: {}",
         db_path.display(),
         out_dir.display()
     );
+    outcome
 }
 
 /// Run the chunker over every code/document file and persist chunks to the

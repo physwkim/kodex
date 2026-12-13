@@ -331,8 +331,9 @@ fn exe_identity() -> Option<(u64, u64, std::time::SystemTime)> {
     Some((meta.dev(), meta.ino(), meta.modified().ok()?))
 }
 
-/// Run the actor (foreground, called by `kodex actor` command).
-pub fn run_actor() {
+/// Run the actor (foreground, called by `kodex actor` command). Finding
+/// another actor already running is not a failure.
+pub fn run_actor() -> crate::error::Result<()> {
     let sock_path = socket_path();
     let _ = std::fs::create_dir_all(crate::registry::kodex_home());
     // A second actor (a client spawned one while the first was still
@@ -343,15 +344,19 @@ pub fn run_actor() {
         .write(true)
         .open(lock_path())
     else {
-        eprintln!("actor: cannot open {}", lock_path().display());
-        return;
+        return Err(crate::error::KodexError::Other(format!(
+            "actor: cannot open {}",
+            lock_path().display()
+        )));
     };
     match lock.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return,
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(e)) => {
-            eprintln!("actor: cannot lock {}: {e}", lock_path().display());
-            return;
+            return Err(crate::error::KodexError::Other(format!(
+                "actor: cannot lock {}: {e}",
+                lock_path().display()
+            )));
         }
     }
     let _ = std::fs::remove_file(&sock_path); // clean stale socket
@@ -359,8 +364,10 @@ pub fn run_actor() {
     let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("actor: failed to bind {}: {e}", sock_path.display());
-            return;
+            return Err(crate::error::KodexError::Other(format!(
+                "actor: failed to bind {}: {e}",
+                sock_path.display()
+            )));
         }
     };
     let pid = std::process::id().to_string();
@@ -399,6 +406,7 @@ pub fn run_actor() {
         }
     });
 
+    let mut outcome = Ok(());
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -440,7 +448,9 @@ pub fn run_actor() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(e) => {
-                eprintln!("actor: accept error: {e}");
+                outcome = Err(crate::error::KodexError::Other(format!(
+                    "actor: accept error: {e}"
+                )));
                 break;
             }
         }
@@ -464,6 +474,7 @@ pub fn run_actor() {
     if std::fs::read_to_string(pid_path()).ok().as_deref() == Some(pid.as_str()) {
         let _ = std::fs::remove_file(pid_path());
     }
+    outcome
 }
 
 /// Fetch counts for the actor's one fetch worker, which `run_actor` joins

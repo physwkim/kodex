@@ -174,38 +174,47 @@ fn resolve_db(graph: &Option<PathBuf>) -> PathBuf {
     graph.clone().unwrap_or_else(kodex::registry::global_db)
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     // Before anything can replace the executable: any command may later
     // spawn the actor from this path.
     kodex::actor::exe_path();
     let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(commands::Failed) => std::process::ExitCode::FAILURE,
+    }
+}
 
+/// Run the command. A failed step has printed its error and fails it, so
+/// a script or hook running kodex sees the failure.
+fn dispatch(cli: Cli) -> commands::Outcome {
+    use commands::failed;
     match cli.command {
-        Some(Commands::Run { path, no_embed }) => commands::run::run_pipeline(&path, no_embed),
+        Some(Commands::Run { path, no_embed }) => commands::run::run_pipeline(&path, no_embed)?,
         Some(Commands::Query {
             question,
             dfs,
             budget,
             graph,
         }) => {
-            commands::query::query(&question, dfs, budget, &resolve_db(&graph));
+            commands::query::query(&question, dfs, budget, &resolve_db(&graph))?;
         }
         Some(Commands::Path {
             source,
             target,
             graph,
-        }) => commands::path(&source, &target, &resolve_db(&graph)),
-        Some(Commands::Explain { node, graph }) => commands::explain(&node, &resolve_db(&graph)),
+        }) => commands::path(&source, &target, &resolve_db(&graph))?,
+        Some(Commands::Explain { node, graph }) => commands::explain(&node, &resolve_db(&graph))?,
         Some(Commands::Watch {
             path,
             debounce,
             vault,
         }) => {
             if let Err(e) = kodex::watch::watch(&path, debounce, vault.as_deref()) {
-                eprintln!("Watch error: {e}");
+                return Err(failed(format!("Watch error: {e}")));
             }
         }
-        Some(Commands::Benchmark { graph }) => commands::benchmark(&resolve_db(&graph)),
+        Some(Commands::Benchmark { graph }) => commands::benchmark(&resolve_db(&graph))?,
         Some(Commands::Hook { action, global }) => {
             let result = if global {
                 match action.as_str() {
@@ -223,16 +232,16 @@ fn main() {
             };
             println!("{result}");
         }
-        Some(Commands::AutoUpdate) => commands::auto_update(),
-        Some(Commands::Update { path }) => commands::update(&path),
-        Some(Commands::ClusterOnly { path }) => commands::cluster_only(&path),
+        Some(Commands::AutoUpdate) => commands::auto_update()?,
+        Some(Commands::Update { path }) => commands::update(&path)?,
+        Some(Commands::ClusterOnly { path }) => commands::cluster_only(&path)?,
         Some(Commands::Add {
             url,
             author,
             contributor,
             dir,
         }) => {
-            commands::add(&url, author.as_deref(), contributor.as_deref(), &dir);
+            commands::add(&url, author.as_deref(), contributor.as_deref(), &dir)?;
         }
         Some(Commands::Install { platform }) => {
             let home = dirs::home_dir()
@@ -244,9 +253,9 @@ fn main() {
             );
         }
         Some(Commands::Workspace { action, vault }) => {
-            commands::workspace::workspace(&action, vault.as_deref());
+            commands::workspace::workspace(&action, vault.as_deref())?;
         }
-        Some(Commands::Serve { graph }) => commands::serve::serve(&resolve_db(&graph)),
+        Some(Commands::Serve { graph }) => commands::serve::serve(&resolve_db(&graph))?,
         Some(Commands::List) => {
             let entries = kodex::registry::list();
             if entries.is_empty() {
@@ -275,7 +284,7 @@ fn main() {
             ) {
                 Ok(0) => println!("No matching knowledge found."),
                 Ok(n) => println!("Removed {n} knowledge entries."),
-                Err(e) => eprintln!("Error: {e}"),
+                Err(e) => return Err(failed(format!("Error: {e}"))),
             }
         }
         Some(Commands::Import { hook }) => {
@@ -284,14 +293,12 @@ fn main() {
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut payload);
                 let claude_dir = dirs::home_dir().unwrap_or_default().join(".claude");
                 if !kodex::import::hook_wrote_memory(&payload, &claude_dir) {
-                    return;
+                    return Ok(());
                 }
             }
-            // A failed import exits non-zero: the import hook reports it so.
             let db = kodex::registry::global_db();
             if !db.exists() {
-                eprintln!("No kodex.db found. Run `kodex run` first.");
-                std::process::exit(1);
+                return Err(failed("No kodex.db found. Run `kodex run` first."));
             }
             let report =
                 kodex::actor::call("import_memories", serde_json::json!({})).and_then(|r| {
@@ -305,37 +312,32 @@ fn main() {
                     "Claude memories: {} added, {} updated, {} removed, {} unchanged",
                     r.added, r.updated, r.removed, r.unchanged
                 ),
-                Err(e) => {
-                    eprintln!("Import error: {e}");
-                    std::process::exit(1);
-                }
+                Err(e) => return Err(failed(format!("Import error: {e}"))),
             }
         }
         Some(Commands::Export) => {
             let db = kodex::registry::global_db();
             if !db.exists() {
-                eprintln!("No kodex.db found. Run `kodex run` first.");
-                return;
+                return Err(failed("No kodex.db found. Run `kodex run` first."));
             }
             match kodex::import::export_to_claude_memories(&db) {
                 Ok(0) => println!("No new knowledge to export."),
                 Ok(n) => println!("Exported {n} entries to ~/.claude/memory/"),
-                Err(e) => eprintln!("Export error: {e}"),
+                Err(e) => return Err(failed(format!("Export error: {e}"))),
             }
         }
         Some(Commands::Ingest { path, max_commits }) => {
             let db = kodex::registry::global_db();
             if !db.exists() {
-                eprintln!("No kodex.db found. Run `kodex run` first.");
-                return;
+                return Err(failed("No kodex.db found. Run `kodex run` first."));
             }
             match kodex::ingest_knowledge::ingest_project(&db, &path, max_commits) {
                 Ok(0) => println!("No new knowledge to ingest."),
                 Ok(n) => println!("Ingested {n} knowledge entries from git/README"),
-                Err(e) => eprintln!("Ingest error: {e}"),
+                Err(e) => return Err(failed(format!("Ingest error: {e}"))),
             }
         }
-        Some(Commands::Actor) => kodex::actor::run_actor(),
+        Some(Commands::Actor) => kodex::actor::run_actor().map_err(failed)?,
         Some(Commands::Embed {
             source_pattern,
             skip_existing,
@@ -343,9 +345,10 @@ fn main() {
             #[cfg(feature = "embeddings")]
             {
                 let db = kodex::registry::global_db();
+                let mut outcome = Ok(());
                 match commands::embed::embed_nodes(&db, source_pattern.as_deref(), skip_existing) {
                     Ok(n) => println!("Embedded {n} nodes."),
-                    Err(e) => eprintln!("Embed error: {e}"),
+                    Err(e) => outcome = Err(failed(format!("Embed error: {e}"))),
                 }
                 // Also embed chunks (chunk-level semantic retrieval). Both passes
                 // share the BGE-small model load — the second `Embedder::new()`
@@ -353,16 +356,17 @@ fn main() {
                 // cache is process-local and the model is already on disk.
                 match commands::embed::embed_chunks(&db, skip_existing) {
                     Ok(n) => println!("Embedded {n} chunks."),
-                    Err(e) => eprintln!("Embed chunks error: {e}"),
+                    Err(e) => outcome = Err(failed(format!("Embed chunks error: {e}"))),
                 }
+                outcome?;
             }
             #[cfg(not(feature = "embeddings"))]
             {
                 let _ = (source_pattern, skip_existing);
-                eprintln!(
+                return Err(failed(
                     "kodex was built without the `embeddings` feature. Reinstall with: \
-                     cargo install kodex --features embeddings"
-                );
+                     cargo install kodex --features embeddings",
+                ));
             }
         }
         Some(Commands::Context {
@@ -377,10 +381,11 @@ fn main() {
         }
         None => {
             if let Some(path) = cli.path {
-                commands::run::run_pipeline(&path, false);
+                commands::run::run_pipeline(&path, false)?;
             } else {
                 println!("kodex: no path specified. Use --help for usage.");
             }
         }
     }
+    Ok(())
 }

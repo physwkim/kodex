@@ -3,11 +3,10 @@ use std::path::Path;
 
 /// Start MCP stdio server. Connects to actor (starts it if needed).
 /// The graph_path argument is unused — actor always uses ~/.kodex/kodex.db.
-pub fn serve(_graph_path: &Path) {
+pub fn serve(_graph_path: &Path) -> super::Outcome {
     // Ensure actor is running
     if let Err(e) = kodex::actor::ensure_running() {
-        eprintln!("Failed to start actor: {e}");
-        return;
+        return Err(super::failed(format!("Failed to start actor: {e}")));
     }
 
     // Get CWD for project context
@@ -54,6 +53,7 @@ pub fn serve(_graph_path: &Path) {
     }
     // A client that closes stdin may still read the answers to what it sent.
     link.wait_answered();
+    Ok(())
 }
 
 /// The connection to the actor, which outlives any one actor: when an actor

@@ -1,10 +1,7 @@
 use std::path::Path;
 
-pub fn query(question: &str, use_dfs: bool, budget: usize, graph_path: &Path) {
-    let graph = match super::load_graph(graph_path) {
-        Some(g) => g,
-        None => return,
-    };
+pub fn query(question: &str, use_dfs: bool, budget: usize, graph_path: &Path) -> super::Outcome {
+    let graph = super::load_graph(graph_path)?;
 
     let terms: Vec<String> = question
         .split_whitespace()
@@ -17,7 +14,7 @@ pub fn query(question: &str, use_dfs: bool, budget: usize, graph_path: &Path) {
 
     if start_nodes.is_empty() {
         println!("No matching nodes found for: {question}");
-        return;
+        return Ok(());
     }
 
     let (visited, edges) = if use_dfs {
@@ -28,4 +25,5 @@ pub fn query(question: &str, use_dfs: bool, budget: usize, graph_path: &Path) {
 
     let text = kodex::serve::subgraph_to_text(&graph, &visited, &edges, budget);
     println!("{text}");
+    Ok(())
 }
