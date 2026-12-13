@@ -19,6 +19,17 @@ fn pid_path() -> PathBuf {
     crate::registry::kodex_home().join("kodex.pid")
 }
 
+/// The build an actor serves, which `call` requires to match its own.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The executable as it was named when this process started. After
+/// `cargo install` replaces it, `current_exe()` names the deleted file, so
+/// the actor watches and `ensure_running` spawns this path instead.
+pub fn exe_path() -> &'static std::path::Path {
+    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kodex")))
+}
+
 /// Check if actor is already running.
 pub fn is_running() -> bool {
     let sock = socket_path();
@@ -35,21 +46,17 @@ pub fn ensure_running() -> crate::error::Result<()> {
         return Ok(());
     }
 
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kodex"));
-
     let _ = std::fs::create_dir_all(crate::registry::kodex_home());
 
-    // Spawn detached process
-    let child = std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe_path())
         .arg("actor")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| crate::error::KodexError::Other(format!("Failed to start actor: {e}")))?;
-
-    // Write PID
-    let _ = std::fs::write(pid_path(), child.id().to_string());
+    // Reap it when it exits, or a long-lived `kodex serve` keeps a zombie.
+    std::thread::spawn(move || child.wait());
 
     // Wait briefly for socket to appear
     for _ in 0..20 {
@@ -62,12 +69,11 @@ pub fn ensure_running() -> crate::error::Result<()> {
     Ok(()) // may not be ready yet, serve will retry
 }
 
-/// Send one request to the actor, starting it if needed, and return its
-/// result.
-pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
+/// Connect to the actor, starting one if none is listening.
+pub fn connect() -> crate::error::Result<std::os::unix::net::UnixStream> {
     ensure_running()?;
     let sock = socket_path();
-    let mut stream = (0..20)
+    (0..20)
         .find_map(|_| {
             std::os::unix::net::UnixStream::connect(&sock)
                 .map_err(|_| std::thread::sleep(std::time::Duration::from_millis(100)))
@@ -78,12 +84,24 @@ pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<ser
                 "cannot connect to the kodex actor at {}",
                 sock.display()
             ))
-        })?;
+        })
+}
+
+/// One request/response round trip on an actor connection; `None` if the
+/// actor closed it unanswered, as one that is exiting does.
+fn round_trip(
+    stream: &std::os::unix::net::UnixStream,
+    method: &str,
+    params: serde_json::Value,
+) -> crate::error::Result<Option<serde_json::Value>> {
     let request =
         serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
-    writeln!(stream, "{request}")?;
+    let mut writer = stream;
+    writeln!(writer, "{request}")?;
     let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line)?;
+    if BufReader::new(stream).read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
     let response: serde_json::Value = serde_json::from_str(&line)?;
     let failure = response
         .get("error")
@@ -95,11 +113,93 @@ pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<ser
     response
         .get("result")
         .cloned()
+        .map(Some)
         .ok_or_else(|| crate::error::KodexError::Other("actor: response has no result".into()))
+}
+
+/// How long `call` waits for an actor of another build to give way.
+const HANDOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Send one request to the actor, starting it if needed, and return its
+/// result. An actor of another build (one that predates the `version`
+/// method answers it with an error) is not asked: `call` waits for it to
+/// exit, as one does once its executable is replaced, and for a fresh one.
+/// A request an exiting actor leaves unanswered goes to the next one.
+pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
+    let deadline = std::time::Instant::now() + HANDOVER_TIMEOUT;
+    loop {
+        let stream = connect()?;
+        let actor_version = round_trip(&stream, "version", serde_json::json!({}))
+            .ok()
+            .flatten()
+            .and_then(|r| r.get("version")?.as_str().map(str::to_string));
+        if actor_version.as_deref() == Some(VERSION) {
+            if let Some(result) = round_trip(&stream, method, params.clone())? {
+                return Ok(result);
+            }
+        }
+        drop(stream);
+        if std::time::Instant::now() >= deadline {
+            return Err(crate::error::KodexError::Other(
+                match actor_version.as_deref() {
+                    Some(VERSION) => "the kodex actor closed the connection unanswered".into(),
+                    v => format!(
+                        "the running kodex actor is version {}, this is {VERSION}; it did not exit",
+                        v.unwrap_or("unknown")
+                    ),
+                },
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Requests in progress, and whether the actor has stopped taking new ones.
+#[derive(Default)]
+struct Requests {
+    state: std::sync::Mutex<(bool, usize)>,
+    idle: std::sync::Condvar,
+}
+
+impl Requests {
+    /// Claim a request slot; false once draining, so the request is left
+    /// unanswered for the client to resend to the next actor.
+    fn begin(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.0 {
+            return false;
+        }
+        st.1 += 1;
+        true
+    }
+
+    fn end(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.1 -= 1;
+        if st.1 == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Stop taking requests and wait for those in progress to be answered.
+    fn drain(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.0 = true;
+        while st.1 > 0 {
+            st = self.idle.wait(st).unwrap();
+        }
+    }
+}
+
+/// The modification time of the executable as it is on disk now.
+fn exe_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(exe_path()).ok()?.modified().ok()
 }
 
 /// Run the actor (foreground, called by `kodex actor` command).
 pub fn run_actor() {
+    use std::os::unix::fs::MetadataExt;
+
     let sock_path = socket_path();
     let _ = std::fs::remove_file(&sock_path); // clean stale socket
     let _ = std::fs::create_dir_all(crate::registry::kodex_home());
@@ -111,46 +211,50 @@ pub fn run_actor() {
             return;
         }
     };
+    // The socket and pid file are removed at exit only while they are still
+    // this actor's: by then a successor may have replaced them.
+    let sock_ino = std::fs::metadata(&sock_path).map(|m| m.ino()).ok();
+    let pid = std::process::id().to_string();
+    let _ = std::fs::write(pid_path(), &pid);
 
     // Non-blocking for idle timeout
     listener
         .set_nonblocking(true)
         .expect("failed to set non-blocking");
 
-    // Record the binary's modification time at startup so we can detect
-    // when `cargo install` replaces the executable while we are running.
-    let exe_path = std::env::current_exe().ok();
-    let start_mtime = exe_path
-        .as_ref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok());
+    // Exit once `cargo install` replaces the executable, so the next client
+    // gets an actor of its own build.
+    let start_mtime = exe_mtime();
+    let replaced = || start_mtime.is_some() && exe_mtime() != start_mtime;
 
     let last_activity = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests = std::sync::Arc::new(Requests::default());
 
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                // A client that connects after the replacement is the new
+                // build: closing on it sends it to a fresh actor.
+                if replaced() {
+                    break;
+                }
                 // Accepted streams must be blocking for BufReader::lines()
                 stream.set_nonblocking(false).ok();
                 *last_activity.lock().unwrap() = std::time::Instant::now();
                 let la = last_activity.clone();
                 let ac = active_connections.clone();
+                let rq = requests.clone();
                 ac.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 std::thread::spawn(move || {
-                    handle_connection(stream);
+                    handle_connection(stream, &rq);
                     ac.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     *la.lock().unwrap() = std::time::Instant::now();
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Exit if the binary on disk was replaced (cargo install).
-                // The next ensure_running() call will spawn a fresh actor.
-                if let (Some(path), Some(mtime)) = (exe_path.as_ref(), start_mtime) {
-                    let current = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-                    if current != Some(mtime) {
-                        break;
-                    }
+                if replaced() {
+                    break;
                 }
                 let idle = last_activity.lock().unwrap().elapsed().as_secs();
                 let conns = active_connections.load(std::sync::atomic::Ordering::Relaxed);
@@ -166,13 +270,20 @@ pub fn run_actor() {
         }
     }
 
-    // Cleanup
-    let _ = std::fs::remove_file(&sock_path);
-    let _ = std::fs::remove_file(pid_path());
+    // Stop listening first, so clients start the successor while the
+    // requests already taken are answered here.
+    drop(listener);
+    if sock_ino.is_some() && std::fs::metadata(&sock_path).map(|m| m.ino()).ok() == sock_ino {
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    requests.drain();
+    if std::fs::read_to_string(pid_path()).ok().as_deref() == Some(pid.as_str()) {
+        let _ = std::fs::remove_file(pid_path());
+    }
 }
 
 /// Handle a single client connection (one JSON-RPC request per line).
-fn handle_connection(stream: std::os::unix::net::UnixStream) {
+fn handle_connection(stream: std::os::unix::net::UnixStream, requests: &Requests) {
     let reader_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -188,6 +299,9 @@ fn handle_connection(stream: std::os::unix::net::UnixStream) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if !requests.begin() {
+            break;
         }
 
         let owned = trimmed.to_string();
@@ -206,10 +320,11 @@ fn handle_connection(stream: std::os::unix::net::UnixStream) {
                 )
             }
         };
-        if writeln!(writer, "{response}").is_err() {
+        let sent = writeln!(writer, "{response}").and_then(|_| writer.flush());
+        requests.end();
+        if sent.is_err() {
             break;
         }
-        let _ = writer.flush();
     }
 }
 
@@ -1732,6 +1847,7 @@ fn process_request(input: &str) -> String {
             Ok(report) => serde_json::json!(report),
             Err(e) => return error_response(&id, &e.to_string()),
         },
+        "version" => serde_json::json!({ "version": VERSION }),
         _ => serde_json::json!({"error": format!("Unknown method: {method}")}),
     };
 

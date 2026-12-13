@@ -1,0 +1,240 @@
+//! The actor handover when the executable is replaced, driven through real
+//! `kodex` processes in a sandboxed HOME.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// A HOME with its own copy of the binary, so replacing it does not touch
+/// the build output other tests run.
+struct Sandbox {
+    home: tempfile::TempDir,
+    pids: std::cell::RefCell<Vec<u32>>,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let home = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(home.path().join("bin")).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_kodex"), home.path().join("bin/kodex")).unwrap();
+        let db = home.path().join(".kodex/kodex.db");
+        kodex::storage::write(&db, kodex::storage::Scope::All, |_| {
+            Ok(kodex::storage::Txn::Commit(()))
+        })
+        .unwrap();
+        Sandbox {
+            home,
+            pids: Default::default(),
+        }
+    }
+
+    fn exe(&self) -> PathBuf {
+        self.home.path().join("bin/kodex")
+    }
+
+    fn sock(&self) -> PathBuf {
+        self.home.path().join(".kodex/kodex.sock")
+    }
+
+    /// What `cargo install` does: a new file renamed over the old name.
+    fn replace_exe(&self) {
+        let staged = self.home.path().join("bin/kodex.new");
+        std::fs::copy(env!("CARGO_BIN_EXE_kodex"), &staged).unwrap();
+        std::fs::rename(&staged, self.exe()).unwrap();
+    }
+
+    fn kodex(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(self.exe());
+        cmd.args(args).env("HOME", self.home.path());
+        cmd
+    }
+
+    fn import(&self) -> std::process::Output {
+        self.kodex(&["import"]).output().unwrap()
+    }
+
+    fn actor_pid(&self) -> u32 {
+        let pid = std::fs::read_to_string(self.home.path().join(".kodex/kodex.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        self.pids.borrow_mut().push(pid);
+        pid
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        for pid in self.pids.borrow().iter() {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+    }
+}
+
+/// Whether a process has exited and been reaped (a zombie still has /proc).
+fn gone_within(pid: u32, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn assert_imported(out: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("Claude memories: 0 added"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[test]
+fn cli_call_right_after_exe_replaced_gets_a_fresh_actor() {
+    let sb = Sandbox::new();
+    assert_imported(&sb.import());
+    let old = sb.actor_pid();
+    sb.replace_exe();
+    assert_imported(&sb.import());
+    assert_ne!(sb.actor_pid(), old);
+    assert!(gone_within(old, Duration::from_secs(3)));
+}
+
+/// An actor of an older build: answers every request "Unknown method", as
+/// one without the `version` method does, then exits after `lifetime`.
+fn old_build_actor(sock: PathBuf, lifetime: Duration) -> std::thread::JoinHandle<Vec<String>> {
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + lifetime;
+        while Instant::now() < deadline {
+            let Ok((stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                let reply = serde_json::json!({"jsonrpc": "2.0", "id": req["id"],
+                    "result": {"error": format!("Unknown method: {method}")}});
+                seen.push(method);
+                let _ = writeln!(writer, "{reply}");
+            }
+        }
+        let _ = std::fs::remove_file(&sock);
+        seen
+    })
+}
+
+#[test]
+fn cli_call_waits_out_an_actor_of_another_build() {
+    let sb = Sandbox::new();
+    let fake = old_build_actor(sb.sock(), Duration::from_millis(600));
+    let out = sb.import();
+    let seen = fake.join().unwrap();
+    assert_imported(&out);
+    sb.actor_pid();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|m| m == "version"), "{seen:?}");
+}
+
+/// `kodex serve` with its stdout read on a thread, one line per response.
+struct Serve {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Serve {
+    fn start(sb: &Sandbox) -> Self {
+        let mut child = sb
+            .kodex(&["serve"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        Serve {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    /// Call an actor method as an MCP tool and return the reply.
+    fn call(&mut self, id: u64) -> serde_json::Value {
+        let req = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "graph_stats", "arguments": {}}});
+        writeln!(self.stdin, "{req}").unwrap();
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(10))
+            .expect("serve answered");
+        serde_json::from_str(&line).unwrap()
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn assert_answered(reply: &serde_json::Value, id: u64) {
+    assert_eq!(reply["id"], id, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\"nodes\""), "{reply}");
+}
+
+#[test]
+fn serve_reconnects_and_reaps_its_actor_after_exe_replaced() {
+    let sb = Sandbox::new();
+    let mut serve = Serve::start(&sb);
+    assert_answered(&serve.call(1), 1);
+    let old = sb.actor_pid();
+    sb.replace_exe();
+    // The old actor is serve's child: it must exit and be reaped.
+    assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
+    assert_answered(&serve.call(2), 2);
+    assert_ne!(sb.actor_pid(), old);
+}
+
+#[test]
+fn serve_resends_a_request_the_exiting_actor_left_unanswered() {
+    let sb = Sandbox::new();
+    // An actor that reads one request and exits without answering it, as
+    // a draining actor does with a request that arrives too late.
+    let listener = UnixListener::bind(sb.sock()).unwrap();
+    let sock = sb.sock();
+    let fake = std::thread::spawn(move || loop {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        if BufReader::new(stream).read_line(&mut line).unwrap() > 0 {
+            std::fs::remove_file(&sock).unwrap();
+            return line;
+        }
+    });
+    let mut serve = Serve::start(&sb);
+    let reply = serve.call(7);
+    assert!(fake.join().unwrap().contains("\"graph_stats\""));
+    assert_answered(&reply, 7);
+    sb.actor_pid();
+}

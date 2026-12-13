@@ -10,47 +10,16 @@ pub fn serve(_graph_path: &Path) {
         return;
     }
 
-    // Connect to actor socket
-    let sock_path = kodex::actor::socket_path();
-    let stream = match connect_with_retry(&sock_path, 10) {
-        Some(s) => s,
-        None => {
-            eprintln!("Failed to connect to actor at {}", sock_path.display());
-            return;
-        }
-    };
-
-    let writer_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to clone stream: {e}");
-            return;
-        }
-    };
-
     // Get CWD for project context
     let cwd = std::env::current_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
         .to_string_lossy()
         .to_string();
 
-    // Proxy: stdin → actor, actor → stdout
-    let mut actor_writer = writer_stream;
-    let actor_reader = BufReader::new(stream);
-
-    // Spawn reader thread: actor → stdout (wrap in MCP format)
-    let reader_handle = std::thread::spawn(move || {
-        for line in actor_reader.lines() {
-            match line {
-                Ok(l) => {
-                    let wrapped = wrap_actor_response(&l);
-                    println!("{wrapped}");
-                    let _ = std::io::stdout().flush();
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    // Proxy: stdin → actor here, actor → stdout on the link's thread.
+    let link = std::sync::Arc::new(ActorLink::default());
+    let reader_link = link.clone();
+    std::thread::spawn(move || reader_link.relay_responses());
 
     // Main thread: stdin → actor (inject project_dir)
     // Intercept MCP protocol messages (initialize, tools/list) locally
@@ -75,30 +44,115 @@ pub fn serve(_graph_path: &Path) {
                 }
                 // Rewrite tools/call → direct method call for actor
                 let forwarded = rewrite_tools_call(trimmed);
-                let enriched = inject_project_dir(&forwarded, &cwd);
-                if let Err(e) = writeln!(actor_writer, "{enriched}") {
-                    eprintln!("[kodex-serve] actor write failed: {e}");
-
-                    break;
-                }
-                let _ = actor_writer.flush();
+                link.send(inject_project_dir(&forwarded, &cwd));
             }
             Err(_) => break,
         }
     }
-
-    let _ = reader_handle.join();
 }
 
-/// Connect to Unix socket with retries.
-fn connect_with_retry(path: &Path, max_retries: u32) -> Option<std::os::unix::net::UnixStream> {
-    for _ in 0..max_retries {
-        if let Ok(stream) = std::os::unix::net::UnixStream::connect(path) {
-            return Some(stream);
+/// The connection to the actor, which outlives any one actor: when an actor
+/// exits (idle timeout, or its executable was replaced) the link connects to
+/// a fresh one and resends every request the old one left unanswered.
+#[derive(Default)]
+struct ActorLink {
+    state: std::sync::Mutex<LinkState>,
+    request_sent: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct LinkState {
+    writer: Option<std::os::unix::net::UnixStream>,
+    /// Requests forwarded but not answered, as (JSON id, line), in send order.
+    pending: Vec<(String, String)>,
+}
+
+impl ActorLink {
+    /// Forward one request. With no live connection it stays pending and
+    /// goes out when the relay thread reconnects.
+    fn send(&self, line: String) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(id) = json_id(&line) {
+            st.pending.push((id, line.clone()));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(w) = st.writer.as_mut() {
+            if writeln!(w, "{line}").and_then(|_| w.flush()).is_err() {
+                st.writer = None;
+            }
+        }
+        self.request_sent.notify_all();
     }
-    None
+
+    /// Relay actor responses to stdout, reconnecting whenever the actor goes.
+    fn relay_responses(&self) {
+        loop {
+            let stream = self.reconnect();
+            for line in BufReader::new(stream).lines() {
+                let Ok(l) = line else { break };
+                if self.answered(&l) {
+                    println!("{}", wrap_actor_response(&l));
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            self.state.lock().unwrap().writer = None;
+        }
+    }
+
+    /// Connect to an actor and resend what is pending. If no actor can be
+    /// reached, answer the pending requests with an error and wait for the
+    /// next request before trying again.
+    fn reconnect(&self) -> std::os::unix::net::UnixStream {
+        loop {
+            match kodex::actor::connect().and_then(|s| Ok((s.try_clone()?, s))) {
+                Ok((mut writer, stream)) => {
+                    let mut st = self.state.lock().unwrap();
+                    let resent = st
+                        .pending
+                        .iter()
+                        .try_for_each(|(_, line)| writeln!(writer, "{line}"));
+                    if resent.and_then(|_| writer.flush()).is_ok() {
+                        st.writer = Some(writer);
+                        return stream;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[kodex-serve] {e}");
+                    let mut st = self.state.lock().unwrap();
+                    for (id, _) in st.pending.drain(..) {
+                        println!(
+                            r#"{{"jsonrpc":"2.0","error":{{"code":-32000,"message":"kodex actor unavailable"}},"id":{id}}}"#
+                        );
+                    }
+                    let _ = std::io::stdout().flush();
+                    while st.pending.is_empty() {
+                        st = self.request_sent.wait(st).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drop a response's request from pending; false for a duplicate answer
+    /// to a request that was already answered.
+    fn answered(&self, response: &str) -> bool {
+        let Some(id) = json_id(response) else {
+            return true;
+        };
+        let mut st = self.state.lock().unwrap();
+        match st.pending.iter().position(|(p, _)| *p == id) {
+            Some(i) => {
+                st.pending.remove(i);
+                true
+            }
+            None => id == "null",
+        }
+    }
+}
+
+/// The `id` of a JSON-RPC message, serialized, if it has one.
+fn json_id(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    v.get("id").map(|id| id.to_string())
 }
 
 /// Handle MCP protocol messages locally (initialize, tools/list, notifications).
