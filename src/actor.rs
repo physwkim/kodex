@@ -22,9 +22,10 @@ fn pid_path() -> PathBuf {
 /// The build an actor serves, which `call` requires to match its own.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The executable as it was named when this process started. After
-/// `cargo install` replaces it, `current_exe()` names the deleted file, so
-/// the actor watches and `ensure_running` spawns this path instead.
+/// The executable as it was named when this process started; `main` calls
+/// this first so it is captured then. After `cargo install` replaces it,
+/// `current_exe()` names the deleted file, so the actor watches and
+/// `ensure_running` spawns this path instead.
 pub fn exe_path() -> &'static std::path::Path {
     static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     EXE.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kodex")))

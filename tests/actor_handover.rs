@@ -200,8 +200,8 @@ impl Drop for Serve {
 
 fn assert_answered(reply: &serde_json::Value, id: u64) {
     assert_eq!(reply["id"], id, "{reply}");
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("\"nodes\""), "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str();
+    assert!(text.is_some_and(|t| t.contains("\"nodes\"")), "{reply}");
 }
 
 #[test]
@@ -237,4 +237,18 @@ fn serve_resends_a_request_the_exiting_actor_left_unanswered() {
     assert!(fake.join().unwrap().contains("\"graph_stats\""));
     assert_answered(&reply, 7);
     sb.actor_pid();
+}
+
+#[test]
+fn serve_started_beside_a_running_actor_respawns_after_exe_replaced() {
+    let sb = Sandbox::new();
+    // An actor is already up, so serve itself spawns nothing at start.
+    assert_imported(&sb.import());
+    let old = sb.actor_pid();
+    let mut serve = Serve::start(&sb);
+    assert_answered(&serve.call(1), 1);
+    sb.replace_exe();
+    assert!(gone_within(old, Duration::from_secs(3)), "actor {old} left");
+    assert_answered(&serve.call(2), 2);
+    assert_ne!(sb.actor_pid(), old);
 }

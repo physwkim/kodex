@@ -175,6 +175,9 @@ fn resolve_db(graph: &Option<PathBuf>) -> PathBuf {
 }
 
 fn main() {
+    // Before anything can replace the executable: any command may later
+    // spawn the actor from this path.
+    kodex::actor::exe_path();
     let cli = Cli::parse();
 
     match cli.command {
