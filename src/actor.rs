@@ -143,23 +143,29 @@ fn round_trip(
         .ok_or_else(|| crate::error::KodexError::Other("actor: response has no result".into()))
 }
 
-/// How long `call` waits for an actor of another build to give way.
-const HANDOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long `call` waits for an actor of another build to give way. One
+/// whose executable was replaced stops listening within 100 ms.
+const HANDOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Send one request to the actor, starting it if needed, and return its
 /// result. An actor of another build (one that predates the `version`
-/// method answers it with an error) is not asked: `call` waits for it to
-/// exit, as one does once its executable is replaced, and for a fresh one.
+/// method answers it with an error) is given `HANDOVER_TIMEOUT` to exit,
+/// as one does once its executable is replaced, and be succeeded by one of
+/// this build; one that stays, such as another install's, is used as is.
 /// A request an exiting actor leaves unanswered goes to the next one.
 pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<serde_json::Value> {
     let deadline = std::time::Instant::now() + HANDOVER_TIMEOUT;
     loop {
         let stream = connect()?;
-        let actor_version = round_trip(&stream, "version", serde_json::json!({}))
+        let handshake = round_trip(&stream, "version", serde_json::json!({}));
+        let answered = !matches!(handshake, Ok(None));
+        let same_build = handshake
             .ok()
             .flatten()
-            .and_then(|r| r.get("version")?.as_str().map(str::to_string));
-        if actor_version.as_deref() == Some(VERSION) {
+            .and_then(|r| r.get("version")?.as_str().map(|v| v == VERSION))
+            .unwrap_or(false);
+        let waiting = !same_build && std::time::Instant::now() < deadline;
+        if answered && !waiting {
             if let Some(result) = round_trip(&stream, method, params.clone())? {
                 return Ok(result);
             }
@@ -167,13 +173,7 @@ pub fn call(method: &str, params: serde_json::Value) -> crate::error::Result<ser
         drop(stream);
         if std::time::Instant::now() >= deadline {
             return Err(crate::error::KodexError::Other(
-                match actor_version.as_deref() {
-                    Some(VERSION) => "the kodex actor closed the connection unanswered".into(),
-                    v => format!(
-                        "the running kodex actor is version {}, this is {VERSION}; it did not exit",
-                        v.unwrap_or("unknown")
-                    ),
-                },
+                "the kodex actor closed the connection unanswered".into(),
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));

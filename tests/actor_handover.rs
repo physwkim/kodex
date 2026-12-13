@@ -299,3 +299,35 @@ fn cli_call_moves_on_when_the_actor_goes_between_version_and_request() {
     assert_imported(&out);
     sb.actor_pid();
 }
+
+#[test]
+fn cli_call_falls_back_to_an_actor_of_another_version_that_stays() {
+    let sb = Sandbox::new();
+    // Another install's actor: a different version whose executable is
+    // never replaced, so it never gives way.
+    let listener = UnixListener::bind(sb.sock()).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let result = if req["method"] == "version" {
+                    serde_json::json!({"version": "0.0.1"})
+                } else {
+                    serde_json::json!({"added": 0, "updated": 0, "removed": 0, "unchanged": 0})
+                };
+                let reply =
+                    serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                let _ = writeln!(writer, "{reply}");
+            }
+        }
+    });
+    let started = Instant::now();
+    assert_imported(&sb.import());
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+}
